@@ -9,12 +9,15 @@
 
     const API_BASE = "https://kambus-backend.onrender.com";
     const WS_BASE = "wss://kambus-backend.onrender.com";
-    const COLLEGE_COORDS = [18.054145359568437, 79.53558731724873];
+    // Only where a map opens when it has nothing better to show.
+    const DEFAULT_MAP_CENTER = [18.054145359568437, 79.53558731724873];
 
     // State Variables
     let activeSection = "dashboard";
     let liveMap = null;
     let liveBusMarkers = {};
+    let liveTrafficLayer = null;
+    let liveMapFitted = false;
     let liveTrackingInterval = null;
     let stopPickerMap = null;
     let stopPickerMarker = null;
@@ -37,13 +40,15 @@
     let cachedStops = [];
     let cachedComplaints = [];
     let currentViewingBusId = null;
+    let selectedStudentIds = new Set();
 
     // =========================================================================
     // AUTHENTICATION & API REQUEST HELPERS
     // =========================================================================
 
+    // Token access lives in kambus-auth.js (KambusAuth).
     function getToken() {
-        return localStorage.getItem("kambus_token") || localStorage.getItem("token") || "";
+        return window.KambusAuth.getToken() || "";
     }
 
     function isSuperAdmin() {
@@ -96,18 +101,16 @@
         }
     }
 
-    function applyCampusScope(endpoint, options = {}) {
+    function applyCampusScope(endpoint) {
         if (!isPlatformSuperAdmin()) return endpoint;
-        const method = (options.method || "GET").toUpperCase();
-        if (method !== "GET") return endpoint;
-
         const campusId = getSelectedCampusId();
         if (!campusId) return endpoint;
 
-        // Scoped operational list/dashboard endpoints:
-        // /admin/dashboard, /admin/buses, /admin/routes, /admin/stops, /admin/students, /admin/parents, /parent/list
-        const regex = /^(\/admin\/(dashboard|buses|routes|stops|students|parents)|\/parent\/list)(\?|$)/;
-        if (!regex.test(endpoint)) return endpoint;
+        // Everything inside one college, reads and changes alike. Managing the
+        // colleges, admins and sessions themselves is platform-wide.
+        const isCampusWork = /^\/(admin|parent)\//.test(endpoint) &&
+            !/^\/admin\/(campuses|campus-location|sessions|audit-logs?|ai|create|admins)(\/|\?|$)/.test(endpoint);
+        if (!isCampusWork) return endpoint;
 
         if (/[?&]campus_id=/.test(endpoint)) return endpoint;
 
@@ -146,10 +149,40 @@
         return escapeHtml(JSON.stringify(String(value ?? "")));
     }
 
+    // A record id for an inline handler: integers stay bare numbers (so the
+    // handler gets the same value as before); anything else is quoted by jsArg.
+    function busTodayNote(s) {
+        // The student is on another bus today: say which, why, and until when.
+        if (!s.bus_today_number) return "";
+        const until = s.bus_today_until ? ` until ${s.bus_today_until}` : "";
+        const why = {
+            missed_bus: "missed bus, until that trip ends",
+            temporary: `temporary stop${until}`,
+            admin_change: `bus change${until}`,
+            breakdown: `Bus ${s.source_bus_number || ""} breakdown${until}`,
+            wait_request: "wait request, until that trip ends"
+        }[s.bus_today_reason] || "today";
+        return `<p class="mt-0.5" style="font-size: 11px; color: #8A5F0A;">On Bus ${escapeHtml(s.bus_today_number)}: ${escapeHtml(why)}</p>`;
+    }
+
+    function idArg(value) {
+        if (value === null || value === undefined || value === "") return "null";
+        return /^-?\d+$/.test(String(value)) ? String(value) : jsArg(value);
+    }
+
+    // Some endpoints send naive UTC times ("2026-12-15T09:38:24"); read a
+    // time with no zone as UTC rather than as this device's local time.
+    function parseServerTime(value) {
+        const text = String(value);
+        const hasZone = /(?:Z|[+-]\d{2}:?\d{2})$/i.test(text);
+        return new Date(hasZone || !/T\d{2}:/.test(text) ? text : `${text}Z`);
+    }
+
     function formatDateTime(isoString) {
         if (!isoString) return "-";
         try {
-            const d = new Date(isoString);
+            const d = parseServerTime(isoString);
+            if (!Number.isFinite(d.getTime())) return isoString;
             return d.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: true }) +
                 " &bull; " + d.toLocaleDateString([], { month: "short", day: "numeric" });
         } catch {
@@ -157,21 +190,7 @@
         }
     }
 
-    function timeAgo(isoString) {
-        if (!isoString) return "-";
-        const t = new Date(isoString).getTime();
-        if (Number.isNaN(t)) return "-";
-        const mins = Math.floor((Date.now() - t) / 60000);
-        if (mins < 1) return "just now";
-        if (mins < 60) return `${mins} min ago`;
-        const hrs = Math.floor(mins / 60);
-        if (hrs < 24) return `${hrs} h ago`;
-        const days = Math.floor(hrs / 24);
-        if (days < 7) return `${days} day${days === 1 ? "" : "s"} ago`;
-        return formatDateTime(isoString);
-    }
-
-    function showToast(type, title, message) {
+    function showToast(type, title, message, duration = 5000) {
         const toast = document.createElement("div");
         toast.className = `fixed bottom-5 right-5 z-[9999] max-w-sm w-full p-4 rounded border flex items-start gap-3 transition-all duration-300 transform translate-y-2 opacity-0 ${
             type === "error"
@@ -204,11 +223,13 @@
         setTimeout(() => {
             toast.classList.add("opacity-0", "translate-y-2");
             setTimeout(() => toast.remove(), 350);
-        }, 5000);
+        }, duration);
     }
 
     async function apiRequest(endpoint, options = {}) {
-        endpoint = applyCampusScope(endpoint, options);
+        endpoint = applyCampusScope(endpoint);
+        const changesData = (options.method || "GET").toUpperCase() !== "GET" && !READ_ONLY_POSTS.test(endpoint);
+        if (changesData) clearResponseCache();
         const token = getToken();
         const headers = {
             "Content-Type": "application/json",
@@ -236,19 +257,261 @@
 
             if (!res.ok) {
                 if (res.status === 401) {
-                    localStorage.removeItem("kambus_token");
+                    window.KambusAuth.clearToken();
                     localStorage.removeItem("kambus_role");
                     localStorage.removeItem("kambus_ops_dashboard");
+                    if (window.AndroidSession && typeof window.AndroidSession.clearSession === "function") {
+                        try { window.AndroidSession.clearSession(); } catch (_) {}
+                    }
                     window.location.href = "index.html";
                     return;
                 }
-                const errorMsg = data.detail || `Server responded with status ${res.status}`;
+                // A rejected form sends `detail` as a list and one readable line in `message`.
+                const errorMsg = (typeof data.detail === "string" && data.detail) || data.message || `Server responded with status ${res.status}`;
                 throw new Error(errorMsg);
+            }
+            if (changesData) {
+                clearResponseCache();  // drop anything read while the edit was on its way
+                schedulePreload();
             }
             return data;
         } catch (error) {
             console.error(`API Request Error [${endpoint}]:`, error);
             throw error;
+        }
+    }
+
+    // =========================================================================
+    // INSTANT SECTIONS: KEEP THE LAST ANSWER, REFRESH IT QUIETLY
+    // =========================================================================
+    // Lists are loaded in the background after the dashboard and kept in memory
+    // only. Opening a section shows what we have at once, asks the server again,
+    // and redraws only if something changed. Any edit empties the store.
+
+    const CACHE_FRESH_MS = 1500;       // just loaded: no need to ask again
+    const PRELOAD_AT_ONCE = 3;
+    const responseCache = new Map();   // scoped endpoint -> { data, text, at }
+    const pendingGets = new Map();     // scoped endpoint -> { promise, listeners }
+    let cacheEpoch = 0;                // an answer from before an edit is not kept
+    let preloadTimer = null;
+
+    function clearResponseCache() {
+        cacheEpoch += 1;
+        responseCache.clear();
+        pendingGets.clear();
+    }
+
+    function fetchAndCache(endpoint) {
+        const key = applyCampusScope(endpoint);
+        const running = pendingGets.get(key);
+        if (running) return running;
+
+        const epoch = cacheEpoch;
+        const request = { listeners: new Set() };
+        pendingGets.set(key, request);
+        request.promise = apiRequest(endpoint).then(data => {
+            if (epoch !== cacheEpoch) return data;
+            const text = JSON.stringify(data);
+            const before = responseCache.get(key);
+            responseCache.set(key, { data, text, at: Date.now() });
+            if (before && before.text !== text) request.listeners.forEach(redraw => redraw());
+            return data;
+        }).finally(() => {
+            if (pendingGets.get(key) === request) pendingGets.delete(key);
+        });
+        return request;
+    }
+
+    // Last known answer at once if there is one (then `redraw` runs only if the
+    // server's new answer differs), otherwise the server's answer.
+    function cachedGet(endpoint, redraw) {
+        const saved = responseCache.get(applyCampusScope(endpoint));
+        if (!saved) return fetchAndCache(endpoint).promise;
+        if (Date.now() - saved.at > CACHE_FRESH_MS) {
+            const request = fetchAndCache(endpoint);
+            if (redraw) request.listeners.add(redraw);
+            request.promise.catch(() => {});  // offline: keep showing what we have
+        }
+        return Promise.resolve(saved.data);
+    }
+
+    // A half-written reply must not disappear because the list was refreshed.
+    function hasUnsentText(container) {
+        return Array.from(container.querySelectorAll("textarea, input[type=text]"))
+            .some(field => field === document.activeElement || field.value !== field.defaultValue);
+    }
+
+    // For lists on screen: shows "Loading" only when there is nothing better to
+    // show, and lets the newest request win when filters change quickly.
+    const listRequests = new WeakMap();
+    async function loadList(container, endpoint, loadingHtml, redraw) {
+        const scope = String(getSelectedCampusId());
+        if (!responseCache.has(applyCampusScope(endpoint))) {
+            if (container.dataset.loadedFor === scope) container.classList.add("is-refreshing");
+            else if (loadingHtml) container.innerHTML = loadingHtml;
+        }
+        const request = cachedGet(endpoint, () => {
+            if (!hasUnsentText(container)) redraw();
+        });
+        listRequests.set(container, request);
+        try {
+            const data = await request;
+            const newest = listRequests.get(container);
+            const result = newest === request ? data : await newest;
+            container.dataset.loadedFor = scope;
+            return result;
+        } catch (error) {
+            delete container.dataset.loadedFor;
+            throw error;
+        } finally {
+            if (listRequests.get(container) === request) container.classList.remove("is-refreshing");
+        }
+    }
+
+    function preloadEndpoints() {
+        if (isPlatformSuperAdmin() && !getSelectedCampusId()) return [];
+        const list = [
+            "/admin/drivers", "/admin/buses", "/admin/students?status=active", "/admin/routes", "/admin/stops",
+            "/admin/complaints", "/admin/alerts", "/admin/today-operations", "/admin/sessions",
+            "/admin/geofence-logs", "/admin/activity-logs"
+        ];
+        if (hasAdminEntitlement("student_to_admin_query")) list.push("/admin/messages", "/admin/group-requests");
+        if (hasAdminEntitlement("temporary_stop_change")) list.push("/admin/temporary-stop-requests", "/admin/permanent-stop-requests");
+        if (hasAdminEntitlement("admin_broadcasts")) list.push("/admin/notifications/history", "/admin/bus-changes");
+        if (isSuperAdmin()) list.push("/admin/admins");
+        const parentsButton = document.getElementById("navBtnParents");
+        if (parentsButton && !parentsButton.classList.contains("hidden")) list.push("/admin/parents");
+        return list;
+    }
+
+    // A few at a time, so the page the admin is looking at is never held up.
+    async function preloadSections() {
+        if (document.visibilityState === "hidden" || !getToken()) return;
+        const epoch = cacheEpoch;
+        const queue = preloadEndpoints().filter(endpoint => !responseCache.has(applyCampusScope(endpoint)));
+        const worker = async () => {
+            while (queue.length && epoch === cacheEpoch) {
+                try { await fetchAndCache(queue.shift()).promise; } catch (_) {}  // the section itself reports errors
+            }
+        };
+        await Promise.all(Array.from({ length: PRELOAD_AT_ONCE }, worker));
+    }
+
+    function schedulePreload(delay = 1200) {
+        clearTimeout(preloadTimer);
+        preloadTimer = setTimeout(preloadSections, delay);
+    }
+
+    // POSTs that only calculate or mark something and change no list
+    const READ_ONLY_POSTS = /^\/admin\/notifications\/calculate-recipients/;
+
+    // =========================================================================
+    // CAMPUS PLAN ENTITLEMENTS & FEATURE GATING
+    // =========================================================================
+
+    let adminCampusEntitlements = null;
+
+    async function loadAdminCampusEntitlements(overrideCampusId = null) {
+        try {
+            const payload = getJwtPayload();
+            const campusId = overrideCampusId !== null ? overrideCampusId : (getSelectedCampusId() || (payload ? payload.campus_id : null));
+            const endpoint = campusId ? `/campus/me/entitlements?campus_id=${campusId}` : `/me/entitlements`;
+            const data = await apiRequest(endpoint);
+            if (data && Array.isArray(data.features)) {
+                adminCampusEntitlements = data;
+                applyAdminFeatureGating();
+            }
+        } catch (e) {
+            console.warn("Could not load campus entitlements:", e);
+        }
+    }
+
+    function hasAdminEntitlement(featureName) {
+        if (isSuperAdmin()) return true;
+        if (!adminCampusEntitlements || !Array.isArray(adminCampusEntitlements.features)) {
+            const basicAllowed = ["live_gps_tracking", "push_notifications", "peer_corroborated_driver_complaints"];
+            return basicAllowed.includes(featureName);
+        }
+        return adminCampusEntitlements.features.includes(featureName);
+    }
+
+    function renderPlanUpgradeView(container, featureTitle, requiredTier, featureDescription, priceInfo) {
+        if (!container || isSuperAdmin()) return;
+        if (!container.dataset.originalContent) {
+            container.dataset.originalContent = container.innerHTML;
+        }
+        const tierBadgeClass = requiredTier === "Premium" ? "bg-purple-100 text-purple-800 border-purple-200" : "bg-amber-100 text-amber-800 border-amber-200";
+        container.innerHTML = `
+            <div class="max-w-2xl mx-auto my-12 p-8 bg-surface rounded-2xl border border-line shadow-xs text-center">
+                <div class="w-14 h-14 mx-auto mb-4 rounded-2xl bg-amber-500/10 text-amber-600 flex items-center justify-center">
+                    <svg class="w-7 h-7" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg>
+                </div>
+                <div class="inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-xs font-bold border ${tierBadgeClass} mb-3">
+                    <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+                    <span>Requires ${requiredTier} Plan</span>
+                </div>
+                <h2 class="text-xl font-bold text-navy tracking-tight">${escapeHtml(featureTitle)}</h2>
+                <p class="text-xs text-ink-muted mt-2 max-w-md mx-auto leading-relaxed">${escapeHtml(featureDescription)}</p>
+                
+                <div class="mt-6 p-4 rounded-xl bg-bg border border-line text-xs text-ink max-w-md mx-auto flex items-center justify-between">
+                    <span class="font-medium text-ink-muted">Plan tier required:</span>
+                    <span class="font-bold text-navy">${requiredTier} (${priceInfo})</span>
+                </div>
+
+                <div class="mt-6 flex items-center justify-center gap-3">
+                    <a href="mailto:support@kambus.in?subject=Upgrade%20Campus%20to%20${requiredTier}%20Plan" class="px-5 py-2.5 rounded-lg bg-brand text-white text-xs font-semibold hover:bg-brand/90 transition shadow-xs">
+                        Contact Support to Upgrade
+                    </a>
+                </div>
+            </div>
+        `;
+    }
+
+    function restorePlanContent(container) {
+        if (!container) return;
+        if (container.dataset.originalContent) {
+            container.innerHTML = container.dataset.originalContent;
+            delete container.dataset.originalContent;
+        }
+    }
+
+    function updateNavBadge(sectionName, requiredTier, isEntitled) {
+        const btn = document.querySelector(`.admin-nav-btn[data-section="${sectionName}"]`);
+        if (!btn) return;
+        const existingBadge = btn.querySelector(".plan-gate-badge");
+        if (isEntitled || isSuperAdmin()) {
+            if (existingBadge) existingBadge.remove();
+            restorePlanContent(document.getElementById(`section-${sectionName}`));
+        } else {
+            if (!existingBadge) {
+                const badge = document.createElement("span");
+                const badgeColor = requiredTier === "Premium" ? "bg-purple-100 text-purple-800" : "bg-amber-100 text-amber-800";
+                badge.className = `ml-auto text-[9px] px-1.5 py-0.5 rounded ${badgeColor} font-bold uppercase tracking-wider inline-flex items-center gap-0.5 plan-gate-badge`;
+                badge.innerHTML = `<svg class="w-2.5 h-2.5" fill="none" stroke="currentColor" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg> ${requiredTier}`;
+                btn.appendChild(badge);
+            }
+        }
+    }
+
+    function applyAdminFeatureGating() {
+        if (isSuperAdmin()) {
+            document.querySelectorAll(".plan-gate-badge").forEach(el => el.remove());
+            document.querySelectorAll("[id^='section-']").forEach(sec => restorePlanContent(sec));
+            return;
+        }
+
+        updateNavBadge("temp-stop-logs", "Top", hasAdminEntitlement("temporary_stop_change"));
+        updateNavBadge("permanent-stop-requests", "Top", hasAdminEntitlement("temporary_stop_change"));
+        updateNavBadge("notifications", "Top", hasAdminEntitlement("admin_broadcasts"));
+        updateNavBadge("messages", "Premium", hasAdminEntitlement("student_to_admin_query"));
+
+        // If currently viewing a section that was gated, reload that section view immediately
+        if (activeSection === "temp-stop-logs" && hasAdminEntitlement("temporary_stop_change")) {
+            loadTemporaryStopLogs();
+        } else if (activeSection === "notifications" && hasAdminEntitlement("admin_broadcasts")) {
+            initAnnouncementComposer();
+        } else if (activeSection === "messages" && hasAdminEntitlement("student_to_admin_query")) {
+            loadMessages();
         }
     }
 
@@ -272,12 +535,24 @@
         document.querySelectorAll(".admin-nav-btn").forEach(btn => {
             if (btn.getAttribute("data-section") === sectionName) {
                 btn.classList.add("active");
+                // Keep the current item visible in the scrolling sidebar
+                btn.scrollIntoView?.({ block: "nearest" });
             } else {
                 btn.classList.remove("active");
             }
         });
 
+        // Phone tab bar follows the same section
+        document.querySelectorAll(".admin-tab").forEach(tab => {
+            const isCurrent = tab.getAttribute("data-tab") === sectionName;
+            tab.classList.toggle("active", isCurrent);
+            if (isCurrent) tab.setAttribute("aria-current", "page");
+            else tab.removeAttribute("aria-current");
+        });
+
         closeMobileSidebar();
+        document.querySelectorAll('[data-modal="true"]:not(.hidden)').forEach(m => m.classList.add("hidden"));
+        document.body.style.overflow = "";
 
         // Load section-specific data
         switch (sectionName) {
@@ -309,21 +584,82 @@
                 loadGeofenceLogs();
                 break;
             case "temp-stop-logs":
+                if (!hasAdminEntitlement("temporary_stop_change")) {
+                    renderPlanUpgradeView(
+                        target,
+                        "Temporary Stop Changes",
+                        "Top",
+                        "Allow students to select temporary pickup and dropoff locations along the route, with automatic route check and administrator approval workflows.",
+                        "₹1,300/mo per bus"
+                    );
+                    break;
+                }
                 loadTemporaryStopLogs();
                 break;
+            case "permanent-stop-requests":
+                if (!hasAdminEntitlement("temporary_stop_change")) {
+                    renderPlanUpgradeView(
+                        target,
+                        "Permanent Stop Change Requests",
+                        "Top",
+                        "Review, approve, or reject student requests to permanently change their assigned pickup stop and bus route.",
+                        "₹1,300/mo per bus"
+                    );
+                    break;
+                }
+                loadPermanentStopRequests();
+                break;
             case "live-map":
-                setTimeout(initLiveMap, 100);
+                requestAnimationFrame(initLiveMap);
                 break;
             case "messages":
+                if (!hasAdminEntitlement("student_to_admin_query")) {
+                    renderPlanUpgradeView(
+                        target,
+                        "Student Messages & Queries",
+                        "Premium",
+                        "Direct communication inbox allowing students to message campus administrators for inquiries, lost property, and transport feedback.",
+                        "₹1,800/mo per bus"
+                    );
+                    break;
+                }
                 loadMessages();
                 break;
             case "notifications":
-                initAnnouncementComposer();
+                if (!hasAdminEntitlement("admin_broadcasts")) {
+                    renderPlanUpgradeView(
+                        target,
+                        "Announcements & Broadcasts",
+                        "Top",
+                        "Send real-time broadcast push notifications, route updates, and announcements to students, parents, and drivers across your campus fleet.",
+                        "₹1,300/mo per bus"
+                    );
+                    break;
+                }
+                composerReady = initAnnouncementComposer();
                 loadAnnouncementHistory();
                 loadAdminBusChanges();
                 break;
             case "alerts":
                 loadAlerts();
+                break;
+            case "speed-alerts":
+                loadSpeedAlerts();
+                break;
+            case "analytics":
+                loadAnalytics();
+                break;
+            case "sos-alerts":
+                loadSOSAlerts();
+                break;
+            case "trip-replay":
+                replayTripsReady = loadReplayTrips();
+                break;
+            case "fees":
+                reloadFees();
+                break;
+            case "compliance":
+                showComplianceTab(document.querySelector(".compliance-tab.active")?.dataset.ctab || "overview");
                 break;
             case "today-operations":
                 loadTodayOperations();
@@ -337,9 +673,28 @@
             case "admins":
                 loadAdmins();
                 break;
+            case "sessions":
+                loadSessions();
+                break;
             case "search":
                 document.getElementById("globalSearchInput")?.focus();
                 break;
+        }
+    }
+
+    // =========================================================================
+    // SCROLL LOCK / UNLOCK HELPERS (FIX-2)
+    // =========================================================================
+
+    function lockScroll() {
+        document.body.style.overflow = "hidden";
+    }
+
+    function unlockScroll() {
+        const hasOpenModal = document.querySelector('[data-modal="true"]:not(.hidden)');
+        const sidebarOpen = document.getElementById("adminSidebar")?.classList.contains("open");
+        if (!hasOpenModal && !sidebarOpen) {
+            document.body.style.overflow = "";
         }
     }
 
@@ -351,9 +706,11 @@
             if (isOpen) {
                 sidebar.classList.remove("open");
                 overlay.classList.add("hidden");
+                unlockScroll();
             } else {
                 sidebar.classList.add("open");
                 overlay.classList.remove("hidden");
+                lockScroll();
             }
         }
     }
@@ -363,6 +720,7 @@
         const overlay = document.getElementById("sidebarOverlay");
         if (sidebar) sidebar.classList.remove("open");
         if (overlay) overlay.classList.add("hidden");
+        unlockScroll();
     }
 
     // =========================================================================
@@ -373,21 +731,21 @@
         if (isPlatformSuperAdmin() && !getSelectedCampusId()) {
             cachedBuses = [];
             document.querySelectorAll(".bus-select-dropdown").forEach(select => {
-                select.innerHTML = `<option value="">-- Select Campus First --</option>`;
+                select.innerHTML = `<option value="">Select Campus First</option>`;
             });
             return;
         }
 
         try {
-            const data = await apiRequest("/admin/buses");
+            const data = await cachedGet("/admin/buses", loadBusesDropdown);
             cachedBuses = data.buses || [];
 
             // Populate all bus select dropdowns
             const busSelects = document.querySelectorAll(".bus-select-dropdown");
             busSelects.forEach(select => {
                 const currentVal = select.value;
-                select.innerHTML = `<option value="">-- Select Bus / Unassigned --</option>` +
-                    cachedBuses.map(b => `<option value="${b.bus_id}">Bus ${escapeHtml(b.bus_number)} (${escapeHtml(b.route_name || 'No route')})</option>`).join("");
+                select.innerHTML = `<option value="">No bus</option>` +
+                    cachedBuses.map(b => `<option value="${escapeHtml(b.bus_id)}">Bus ${escapeHtml(b.bus_number)} (${escapeHtml(b.route_name || 'No route')})</option>`).join("");
                 if (currentVal) select.value = currentVal;
             });
 
@@ -395,8 +753,8 @@
             const filterBus = document.getElementById("studentFilterBus");
             if (filterBus) {
                 const curFilter = filterBus.value;
-                filterBus.innerHTML = `<option value="">-- All Buses --</option>` +
-                    cachedBuses.map(b => `<option value="${b.bus_id}">Bus ${escapeHtml(b.bus_number)}</option>`).join("");
+                filterBus.innerHTML = `<option value="">All Buses</option>` +
+                    cachedBuses.map(b => `<option value="${escapeHtml(b.bus_id)}">Bus ${escapeHtml(b.bus_number)}</option>`).join("");
                 if (curFilter) filterBus.value = curFilter;
             }
 
@@ -404,8 +762,8 @@
             const annBus = document.getElementById("announcementTargetBus");
             if (annBus) {
                 const curAnnBus = annBus.value;
-                annBus.innerHTML = `<option value="">-- Select Bus --</option>` +
-                    cachedBuses.map(b => `<option value="${b.bus_id}">Bus ${escapeHtml(b.bus_number)} (${escapeHtml(b.route_name || 'No route')})</option>`).join("");
+                annBus.innerHTML = `<option value="">Select Bus</option>` +
+                    cachedBuses.map(b => `<option value="${escapeHtml(b.bus_id)}">Bus ${escapeHtml(b.bus_number)} (${escapeHtml(b.route_name || 'No route')})</option>`).join("");
                 if (curAnnBus) annBus.value = curAnnBus;
             }
         } catch (e) {
@@ -415,13 +773,13 @@
 
     async function loadDriversDropdown() {
         try {
-            const data = await apiRequest("/admin/drivers");
+            const data = await cachedGet("/admin/drivers", loadDriversDropdown);
             cachedDrivers = data.drivers || [];
             const selects = document.querySelectorAll(".driver-select-dropdown");
             selects.forEach(select => {
                 const currentVal = select.value;
-                select.innerHTML = `<option value="">-- Select Driver / Unassigned --</option>` +
-                    cachedDrivers.map(d => `<option value="${d.driver_id}">${escapeHtml(d.name || d.driver_code)} (${escapeHtml(d.driver_code)})</option>`).join("");
+                select.innerHTML = `<option value="">${/filter/i.test(select.id) ? "All drivers" : "No driver"}</option>` +
+                    cachedDrivers.map(d => `<option value="${escapeHtml(d.driver_id)}">${escapeHtml(d.name || d.driver_code)} (${escapeHtml(d.driver_code)})</option>`).join("");
                 if (currentVal) select.value = currentVal;
             });
         } catch (e) {
@@ -433,19 +791,19 @@
         if (isPlatformSuperAdmin() && !getSelectedCampusId()) {
             cachedRoutes = [];
             document.querySelectorAll(".route-select-dropdown").forEach(select => {
-                select.innerHTML = `<option value="">-- Select Campus First --</option>`;
+                select.innerHTML = `<option value="">Select Campus First</option>`;
             });
             return;
         }
 
         try {
-            const data = await apiRequest("/admin/routes");
+            const data = await cachedGet("/admin/routes", loadRoutesDropdown);
             cachedRoutes = data.routes || [];
             const selects = document.querySelectorAll(".route-select-dropdown");
             selects.forEach(select => {
                 const currentVal = select.value;
-                select.innerHTML = `<option value="">-- Select Route / Unassigned --</option>` +
-                    cachedRoutes.map(r => `<option value="${r.route_id}">${escapeHtml(r.name)} (${r.stops_count} stops)</option>`).join("");
+                select.innerHTML = `<option value="">${/filter/i.test(select.id) ? "All routes" : "No route"}</option>` +
+                    cachedRoutes.map(r => `<option value="${escapeHtml(r.route_id)}">${escapeHtml(r.name)} (${r.stops_count} stops)</option>`).join("");
                 if (currentVal) select.value = currentVal;
             });
 
@@ -453,8 +811,8 @@
             const annRoute = document.getElementById("announcementTargetRoute");
             if (annRoute) {
                 const curAnnRoute = annRoute.value;
-                annRoute.innerHTML = `<option value="">-- Select Route --</option>` +
-                    cachedRoutes.map(r => `<option value="${r.route_id}">${escapeHtml(r.name)}</option>`).join("");
+                annRoute.innerHTML = `<option value="">Select Route</option>` +
+                    cachedRoutes.map(r => `<option value="${escapeHtml(r.route_id)}">${escapeHtml(r.name)}</option>`).join("");
                 if (curAnnRoute) annRoute.value = curAnnRoute;
             }
         } catch (e) {
@@ -466,19 +824,19 @@
         if (isPlatformSuperAdmin() && !getSelectedCampusId()) {
             cachedStops = [];
             document.querySelectorAll(".stop-select-dropdown").forEach(select => {
-                select.innerHTML = `<option value="">-- Select Campus First --</option>`;
+                select.innerHTML = `<option value="">Select Campus First</option>`;
             });
             return;
         }
 
         try {
-            const data = await apiRequest("/admin/stops");
+            const data = await cachedGet("/admin/stops", loadStopsDropdown);
             cachedStops = data.stops || [];
             const selects = document.querySelectorAll(".stop-select-dropdown");
             selects.forEach(select => {
                 const currentVal = select.value;
-                select.innerHTML = `<option value="">-- Select Stop / Unassigned --</option>` +
-                    cachedStops.map(s => `<option value="${s.stop_id}">${escapeHtml(s.name)} (${escapeHtml(s.route_name || 'Route ' + s.route_id)})</option>`).join("");
+                select.innerHTML = `<option value="">No stop</option>` +
+                    cachedStops.map(s => `<option value="${escapeHtml(s.stop_id)}">${escapeHtml(s.name)} (${escapeHtml(s.route_name || 'Route ' + s.route_id)})</option>`).join("");
                 if (currentVal) select.value = currentVal;
             });
         } catch (e) {
@@ -494,10 +852,30 @@
         document.getElementById("addBusModal")?.classList.remove("hidden");
     }
 
+    // A student can be added even when the plans cannot be read.
+    async function loadStudentFeePlans() {
+        const select = document.getElementById("addStudentFeePlan");
+        if (!select) return;
+        const plans = await activePlanOptions().catch(() => null);
+        const none = plans === null ? "Couldn’t load fee plans" : plans.length ? "No fee for now" : "No fee plan yet (add one in Bus Fees)";
+        select.innerHTML = `<option value="">${none}</option>` +
+            (plans || []).map(p => `<option value="${escapeHtml(p.value)}">${escapeHtml(p.label)}</option>`).join("");
+    }
+
+    function toggleStudentFeeDate() {
+        const chosen = Boolean(document.getElementById("addStudentFeePlan")?.value);
+        document.getElementById("addStudentFeeDateRow")?.classList.toggle("hidden", !chosen);
+        const due = document.getElementById("addStudentFeeDate");
+        if (due) due.required = chosen;
+        const submit = document.getElementById("addStudentSubmit");
+        if (submit) submit.textContent = chosen ? "Create and go to payment" : "Create Student";
+    }
+
     async function openAddStudentModal() {
-        await Promise.all([loadBusesDropdown(), loadStopsDropdown()]);
+        await Promise.all([loadBusesDropdown(), loadStopsDropdown(), loadStudentFeePlans()]);
         const form = document.querySelector("#addStudentModal form");
         if (form) form.reset();
+        toggleStudentFeeDate();
         document.getElementById("addStudentModal")?.classList.remove("hidden");
     }
 
@@ -523,7 +901,7 @@
         };
         updateAddStopModeButtons();
         document.getElementById("addStopModal")?.classList.remove("hidden");
-        setTimeout(() => initStopMapPicker(17.985, 79.595), 150);
+        setTimeout(() => initStopMapPicker(), 150);
     }
 
     // =========================================================================
@@ -531,6 +909,8 @@
     // =========================================================================
 
     function renderDashboardNoCampusSelected() {
+        const headline = document.getElementById("dashboardHeadline");
+        if (headline) headline.textContent = "Choose a campus to begin";
         document.getElementById("statTotalBuses").textContent = "--";
         document.getElementById("statActiveBuses").textContent = "--";
         document.getElementById("statOfflineBuses").textContent = "--";
@@ -539,18 +919,13 @@
         document.getElementById("statTravellingToday").textContent = "--";
         document.getElementById("statTotalRoutes").textContent = "--";
         document.getElementById("statTotalStops").textContent = "--";
-        ["statActiveHint", "statOfflineHint", "statTravellingHint", "dashboardAlertCount", "dashboardUpdatedAt"].forEach(id => {
-            const el = document.getElementById(id);
-            if (el) el.textContent = "";
-        });
-        document.getElementById("kpiOfflineBuses")?.classList.remove("kpi-card--warn");
 
         const activeTripsContainer = document.getElementById("dashboardActiveTrips");
         if (activeTripsContainer) {
             activeTripsContainer.innerHTML = `
-                <div class="p-8 text-center text-xs text-amber-800 bg-amber-50/60 border border-amber-200/80 rounded">
-                    <p class="font-bold text-sm">No Campus Selected</p>
-                    <p class="mt-1 text-slate-500">Please choose a campus from the dropdown in the top navigation to view active trips and dashboard statistics.</p>
+                <div class="p-8 text-center text-xs text-navy bg-surface border border-line rounded-xl shadow-xs">
+                    <p class="font-bold text-sm text-navy">No Campus Selected</p>
+                    <p class="mt-1 text-ink-muted">Please choose a campus from the dropdown in the top navigation to view active trips and dashboard statistics.</p>
                 </div>
             `;
         }
@@ -558,9 +933,9 @@
         const recentAlertsContainer = document.getElementById("dashboardRecentAlerts");
         if (recentAlertsContainer) {
             recentAlertsContainer.innerHTML = `
-                <div class="p-8 text-center text-xs text-amber-800 bg-amber-50/60 border border-amber-200/80 rounded">
-                    <p class="font-bold text-sm">No Campus Selected</p>
-                    <p class="mt-1 text-slate-500">Please choose a campus from the dropdown in the top navigation to view recent alerts.</p>
+                <div class="p-8 text-center text-xs text-navy bg-surface border border-line rounded-xl shadow-xs">
+                    <p class="font-bold text-sm text-navy">No Campus Selected</p>
+                    <p class="mt-1 text-ink-muted">Please choose a campus from the dropdown in the top navigation to view recent alerts.</p>
                 </div>
             `;
         }
@@ -591,40 +966,36 @@
         setVal("statTotalRoutes", data.total_routes);
         setVal("statTotalStops", data.total_stops);
 
-        // Context under the numbers + semantic color for offline buses
-        const setText = (id, text) => {
-            const el = document.getElementById(id);
-            if (el) el.textContent = text;
-        };
-        setText("statActiveHint", data.total_buses ? `of ${data.total_buses} buses` : "");
-        setText("statTravellingHint", data.total_students ? `of ${data.total_students} students` : "");
-        setText("statOfflineHint", data.offline_buses ? "Needs attention" : "");
-        document.getElementById("kpiOfflineBuses")?.classList.toggle("kpi-card--warn", Number(data.offline_buses) > 0);
+        const headline = document.getElementById("dashboardHeadline");
+        if (headline) {
+            const onRoad = (data.active_trips || []).length;
+            headline.textContent = onRoad === 0
+                ? "No buses on the road right now"
+                : `${onRoad} ${onRoad === 1 ? "bus" : "buses"} on the road right now`;
+        }
+        const dateLine = document.getElementById("dashboardDate");
+        if (dateLine) {
+            dateLine.textContent = new Date().toLocaleDateString("en-IN", { weekday: "long", day: "numeric", month: "long" });
+        }
 
         // Render Active Trips
         const activeTripsContainer = document.getElementById("dashboardActiveTrips");
         if (activeTripsContainer) {
             if (!data.active_trips || data.active_trips.length === 0) {
-                activeTripsContainer.innerHTML = `
-                    <div class="empty-state">
-                        <span class="empty-icon"><svg aria-hidden="true"><use href="icons.svg#icon-bus"/></svg></span>
-                        <p class="empty-title">No buses on the road right now</p>
-                        <p class="empty-sub">Trips show up here as soon as a driver starts one.</p>
-                        <button type="button" class="empty-cta" onclick="window.KambusAdmin.showSection('today-operations')">Open today's operations</button>
-                    </div>`;
+                activeTripsContainer.innerHTML = `<div class="empty"><svg aria-hidden="true"><use href="icons.svg#icon-bus"/></svg><b>No trips in progress</b>Buses appear here when drivers start a trip.</div>`;
             } else {
                 activeTripsContainer.innerHTML = data.active_trips.map(trip => `
-                    <div class="p-3 bg-slate-50 border border-slate-200/80 rounded flex items-center justify-between gap-2">
+                    <div class="kx-card-sub p-3 flex items-center justify-between gap-2">
                         <div>
                             <div class="flex items-center gap-2">
-                                <span class="w-2 h-2 rounded-full bg-ok/100 animate-pulse"></span>
-                                <span class="font-black text-slate-900 text-xs">${escapeHtml(trip.bus_number)}</span>
-                                <span class="text-slate-400">&bull;</span>
-                                <span class="text-slate-600 text-xs font-semibold">${escapeHtml(trip.route_name || 'Campus Route')}</span>
+                                <span class="w-2 h-2 rounded-full animate-pulse" style="background-color: var(--success);"></span>
+                                <span class="font-bold text-xs whitespace-nowrap" style="color: var(--navy-900);">Bus ${escapeHtml(trip.bus_number)}</span>
+                                <span style="color: var(--border);">&bull;</span>
+                                <span class="text-xs font-semibold" style="color: var(--text-muted);">${escapeHtml(trip.route_name || 'Campus Route')}</span>
                             </div>
-                            <p class="text-[11px] text-slate-500 mt-0.5">Driver: <strong>${escapeHtml(trip.driver_name)}</strong> &bull; Started: ${formatDateTime(trip.started_at)}</p>
+                            <p class="text-[11px] mt-0.5" style="color: var(--text-muted);">Driver: <strong style="color: var(--text);">${escapeHtml(trip.driver_name)}</strong> &bull; Started: ${formatDateTime(trip.started_at)}</p>
                         </div>
-                        <button onclick="window.KambusAdmin.openBusModal(${trip.bus_id})" class="px-2.5 py-1.5 bg-white border border-slate-200 hover:bg-slate-50 rounded-lg text-xs font-bold text-slate-700 shadow-2xs">
+                        <button onclick="window.KambusAdmin.openBusModal(${idArg(trip.bus_id)})" class="btn-secondary" style="padding: 4px 10px; font-size: 11px;">
                             View Bus
                         </button>
                     </div>
@@ -635,70 +1006,48 @@
         // Render Recent Alerts
         const recentAlertsContainer = document.getElementById("dashboardRecentAlerts");
         if (recentAlertsContainer && data.recent_alerts) {
-            const unreadCount = data.recent_alerts.filter(a => a.is_read === false).length;
-            setText("dashboardAlertCount", unreadCount ? `${unreadCount} new` : "");
-
             if (data.recent_alerts.length === 0) {
-                recentAlertsContainer.innerHTML = `<div class="empty-state"><p class="empty-title">All clear</p><p class="empty-sub">No operational alerts have been logged.</p></div>`;
+                recentAlertsContainer.innerHTML = `<div class="empty"><svg aria-hidden="true"><use href="icons.svg#icon-check"/></svg><b>All clear</b>No recent alerts.</div>`;
             } else {
-                recentAlertsContainer.innerHTML = data.recent_alerts.slice(0, 4).map(alert => {
-                    const sev = alert.type === "emergency_sos" ? "high" : (alert.type === "detour_alert" ? "med" : "info");
-                    const chip = { high: "Emergency", med: "Detour", info: "Notice" }[sev];
-                    const unread = alert.is_read === false;
-                    const ageMs = Date.now() - new Date(alert.created_at).getTime();
-                    const stale = !unread && sev !== "high" && ageMs > 24 * 60 * 60 * 1000;
-                    const meta = [
-                        `<span title="${formatDateTime(alert.created_at)}">${timeAgo(alert.created_at)}</span>`,
-                        alert.bus_number ? `Bus ${escapeHtml(alert.bus_number)}` : "",
-                        alert.driver_name ? `Driver ${escapeHtml(alert.driver_name)}` : ""
-                    ].filter(Boolean).join(" &middot; ");
-                    const canAck = unread && alert.id != null;
-                    return `
-                        <div class="alert-row alert-row--${sev}${stale ? " alert-row--stale" : ""}">
-                            <div class="min-w-0">
-                                <div class="alert-head">
-                                    ${unread ? '<span class="alert-dot" title="Not yet acknowledged"></span>' : ""}
-                                    <span class="alert-title">${escapeHtml(alert.title)}</span>
-                                    <span class="alert-chip">${chip}</span>
-                                </div>
-                                <p class="alert-msg">${escapeHtml(alert.message)}</p>
-                                <p class="alert-meta">${meta}</p>
+                recentAlertsContainer.innerHTML = data.recent_alerts.slice(0, 4).map(alert => `
+                    <div class="py-2.5 flex items-start justify-between gap-3 text-xs" style="border-bottom: 1px solid var(--border);">
+                        <div class="min-w-0">
+                            <div class="flex items-center gap-1.5">
+                                <span class="w-4 h-4 shrink-0 flex items-center justify-center">${alert.type === 'emergency_sos' || alert.type === 'sos_alert' ? '<svg class="w-4 h-4" style="color: var(--danger);"><use href="icons.svg#icon-alert"/></svg>' : '<svg class="w-4 h-4" style="color: var(--warning);"><use href="icons.svg#icon-alert"/></svg>'}</span>
+                                <span class="font-bold truncate" style="color: var(--text);">${escapeHtml(alert.title)}</span>
                             </div>
-                            ${canAck ? `<button type="button" class="alert-ack" onclick="window.KambusAdmin.acknowledgeAlert(${Number(alert.id)})">Acknowledge</button>` : ""}
-                        </div>`;
-                }).join("");
+                            <p class="text-[11px] truncate mt-0.5" style="color: var(--text-muted);">${escapeHtml(alert.message)}</p>
+                        </div>
+                        <span class="text-[10px] shrink-0" style="color: var(--text-muted);">${formatDateTime(alert.created_at)}</span>
+                    </div>
+                `).join("");
             }
         }
     }
 
-    async function loadDashboard() {
+    async function loadDashboard(isBackground = false) {
         if (isPlatformSuperAdmin() && !getSelectedCampusId()) {
             renderDashboardNoCampusSelected();
             return;
         }
 
-        if (!window.__opsDashboardLoadedFromLogin) {
-            window.__opsDashboardLoadedFromLogin = true;
+        if (!isBackground && !window.__opsDashboardLoadedFromLogin) {
             const initialOps = getInitialOpsDashboard();
             if (initialOps) {
-                // Paint the sign-in snapshot instantly, then fall through and fetch
-                // fresh data. Previously this returned early, so Refresh kept
-                // re-showing the same stale snapshot from localStorage.
+                window.__opsDashboardLoadedFromLogin = true;
                 renderDashboardData(initialOps);
-                localStorage.removeItem("kambus_ops_dashboard");
+                return;
             }
         }
 
         try {
             const data = await apiRequest("/admin/dashboard");
             renderDashboardData(data);
-            const stamp = document.getElementById("dashboardUpdatedAt");
-            if (stamp) {
-                stamp.textContent = "Updated " + new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hour12: true });
-            }
         } catch (error) {
             console.error("Dashboard load failed:", error);
-            showToast("error", "Error", "Could not refresh overview stats.");
+            if (!isBackground) {
+                showToast("error", "Error", "Could not refresh overview stats.");
+            }
         }
     }
 
@@ -712,14 +1061,13 @@
 
         if (isPlatformSuperAdmin() && !getSelectedCampusId()) {
             cachedBuses = [];
-            container.innerHTML = `<div class="p-8 text-center text-xs text-amber-800 bg-amber-50/60 border border-amber-200/80 rounded col-span-full font-semibold">No campus selected. Please select a campus from the top navigation to view its bus fleet.</div>`;
+            container.innerHTML = `<div class="p-8 text-center text-xs text-amber-800 bg-amber-50/60 border border-amber-200/80 rounded-xl col-span-full font-semibold">No campus selected. Please select a campus from the top navigation to view its bus fleet.</div>`;
             return;
         }
 
-        container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">Loading bus fleet...</div>`;
 
         try {
-            const data = await apiRequest("/admin/buses");
+            const data = await loadList(container, "/admin/buses", `<div class="p-8 text-center text-xs text-slate-400">Loading bus fleet...</div>`, loadBuses);
             cachedBuses = data.buses || [];
             renderBusesList(cachedBuses);
         } catch (error) {
@@ -732,20 +1080,25 @@
         if (!container) return;
 
         if (buses.length === 0) {
-            container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400 col-span-full">No buses registered in fleet. Click "Add Bus" to create one.</div>`;
+            container.innerHTML = `<div class="kx-empty-card text-xs text-slate-400 col-span-full">No buses registered in fleet. Click "Add Bus" to create one.</div>`;
             return;
         }
 
         container.innerHTML = buses.map(bus => `
-            <div class="bg-white border border-slate-200/90 rounded p-4 shadow-xs hover:border-brand/40 transition cursor-pointer flex flex-col justify-between" onclick="window.KambusAdmin.openBusModal(${bus.bus_id})">
+            <div class="kx-card kx-card-interactive p-4 flex flex-col justify-between" onclick="window.KambusAdmin.openBusModal(${idArg(bus.bus_id)})">
                 <div>
                     <div class="flex items-start justify-between gap-2">
                         <div>
-                            <span class="text-base font-black text-slate-900">Bus ${escapeHtml(bus.bus_number)}</span>
+                            <div class="flex items-center gap-1.5 flex-wrap">
+                                <span class="text-base font-black text-slate-900">Bus ${escapeHtml(bus.bus_number)}</span>
+                                ${bus.gender_restriction === 'girls_only' ? '<span class="px-2 py-0.5 rounded text-[10px] font-black bg-pink-50 text-pink-700 border border-pink-200">Girls only</span>' :
+                                  bus.gender_restriction === 'boys_only' ? '<span class="px-2 py-0.5 rounded text-[10px] font-black bg-blue-50 text-blue-700 border border-blue-200">Boys only</span>' :
+                                  ''}
+                            </div>
                             <p class="text-[11px] font-mono text-slate-400">${escapeHtml(bus.registration_number || 'No reg number')}</p>
                         </div>
                         <span class="px-2.5 py-0.5 rounded-full text-[10px] font-black inline-flex items-center gap-1 ${bus.trip_status === 'active' ? 'bg-ok/10 text-ok' : 'bg-surface text-ink-muted border border-line'}">
-                            ${bus.trip_status === 'active' ? '<span class="w-1.5 h-1.5 rounded-full bg-ok inline-block shrink-0"></span>IN TRANSIT' : 'IDLE'}
+                            ${bus.trip_status === 'active' ? '<span class="w-1.5 h-1.5 rounded-full bg-ok inline-block shrink-0"></span>On a trip' : 'Not running'}
                         </span>
                     </div>
 
@@ -766,7 +1119,7 @@
                         <svg class="w-3.5 h-3.5 text-ink-muted shrink-0"><use href="icons.svg#icon-users"/></svg>
                         <span><strong>${bus.student_count}</strong> students (${bus.travelling_today_count} today)</span>
                     </span>
-                    <button type="button" onclick="event.stopPropagation(); window.KambusAdmin.deleteBus(${bus.bus_id}, ${jsArg(bus.bus_number)})" class="text-slate-300 hover:text-danger p-1 transition" title="Delete Bus">
+                    <button type="button" onclick="event.stopPropagation(); window.KambusAdmin.deleteBus(${idArg(bus.bus_id)}, ${jsArg(bus.bus_number)})" class="text-slate-500 hover:text-danger p-1 transition" title="Delete Bus">
                         <svg class="w-4 h-4 shrink-0" aria-hidden="true"><use href="icons.svg#icon-trash"/></svg>
                     </button>
                 </div>
@@ -777,101 +1130,130 @@
     async function openBusModal(busId) {
         currentViewingBusId = busId;
         try {
-            await Promise.all([loadDriversDropdown(), loadRoutesDropdown()]);
-            const bus = await apiRequest(`/admin/buses/${busId}`);
+            // The list already has everything except the students: open with that at
+            // once, then complete it when the server answers.
+            const known = cachedBuses.find(b => Number(b.bus_id) === Number(busId));
+            const quick = known && cachedDrivers.length > 0 && cachedRoutes.length > 0;
+            if (quick) renderBusModal({ ...known, students: null });
+            loadRecords("vehicle", busId);
 
-            document.getElementById("modalBusId").value = bus.bus_id;
-            document.getElementById("modalBusTitle").textContent = `Bus ${bus.bus_number}`;
-            document.getElementById("modalBusReg").textContent = bus.registration_number ? `Reg: ${bus.registration_number}` : "No registration number";
-
-            // Editable general fields (BUG-008)
-            document.getElementById("modalEditBusNumber").value = bus.bus_number || "";
-            document.getElementById("modalEditBusReg").value = bus.registration_number || "";
-            document.getElementById("modalEditBusStatus").value = bus.status || "active";
-
-            const badge = document.getElementById("modalBusStatusBadge");
-            if (badge) {
-                badge.className = `px-2.5 py-1 rounded-full text-xs font-black inline-flex items-center gap-1.5 ${bus.trip_status === 'active' ? 'bg-ok/10 text-ok' : 'bg-surface text-ink-muted border border-line'}`;
-                badge.innerHTML = bus.trip_status === 'active' ? '<span class="w-1.5 h-1.5 rounded-full bg-ok inline-block shrink-0"></span>IN TRANSIT' : 'IDLE';
-            }
-
-            document.getElementById("modalBusStudentCount").textContent = bus.student_count || 0;
-            document.getElementById("modalBusTravellingCount").textContent = bus.travelling_today_count || 0;
-
-            document.getElementById("modalBusDriverName").textContent = bus.driver_name || "Unassigned";
-            document.getElementById("modalBusDriverPhone").textContent = bus.driver_phone ? bus.driver_phone : "";
-            document.getElementById("modalBusDriverSelect").value = bus.driver_id || "";
-
-            document.getElementById("modalBusRouteName").textContent = bus.route_name || "Unassigned";
-            document.getElementById("modalBusRouteSelect").value = bus.route_id || "";
-
-            // Render Assigned Students List
-            const studentsContainer = document.getElementById("modalBusStudentsList");
-            const students = bus.students || [];
-            if (students.length === 0) {
-                studentsContainer.innerHTML = `<div class="p-3 text-center text-slate-400">No students assigned to this bus.</div>`;
-            } else {
-                studentsContainer.innerHTML = students.map(s => `
-                    <div class="py-1.5 flex items-center justify-between gap-2">
-                        <span class="font-bold text-slate-900">${escapeHtml(s.name)} (${escapeHtml(s.roll_number)})</span>
-                        <span class="text-[11px] text-slate-500 font-semibold">${escapeHtml(s.stop_name || 'No Stop')}</span>
-                    </div>
-                `).join("");
-            }
-
-            // Hook Save General Props Button (BUG-008)
-            const btnGeneral = document.getElementById("btnSaveBusGeneralProps");
-            if (btnGeneral) {
-                btnGeneral.onclick = () => submitUpdateBusGeneralProps(bus.bus_id);
-            }
-
-            // Hook Driver and Route Save Buttons
-            const btnDriver = document.getElementById("btnSaveBusDriver");
-            if (btnDriver) {
-                btnDriver.onclick = async () => {
-                    const newDriverId = document.getElementById("modalBusDriverSelect").value;
-                    try {
-                        await apiRequest(`/admin/buses/${bus.bus_id}/assign-driver`, {
-                            method: "POST",
-                            body: { driver_id: newDriverId ? parseInt(newDriverId) : null }
-                        });
-                        showToast("success", "Driver Updated", `Assigned driver to Bus ${bus.bus_number}`);
-                        openBusModal(bus.bus_id);
-                        loadBuses();
-                    } catch (e) {
-                        showToast("error", "Failed", e.message);
-                    }
-                };
-            }
-
-            const btnRoute = document.getElementById("btnSaveBusRoute");
-            if (btnRoute) {
-                btnRoute.onclick = async () => {
-                    const newRouteId = document.getElementById("modalBusRouteSelect").value;
-                    try {
-                        await apiRequest(`/admin/buses/${bus.bus_id}/assign-route`, {
-                            method: "POST",
-                            body: { route_id: newRouteId ? parseInt(newRouteId) : null }
-                        });
-                        showToast("success", "Route Updated", `Assigned route to Bus ${bus.bus_number}`);
-                        openBusModal(bus.bus_id);
-                        loadBuses();
-                    } catch (e) {
-                        showToast("error", "Failed", e.message);
-                    }
-                };
-            }
-
-            document.getElementById("busDetailsModal")?.classList.remove("hidden");
+            const [bus] = await Promise.all([
+                apiRequest(`/admin/buses/${busId}`),
+                loadDriversDropdown(),
+                loadRoutesDropdown()
+            ]);
+            if (currentViewingBusId !== busId) return;  // another bus was opened meanwhile
+            if (quick && document.getElementById("busDetailsModal")?.classList.contains("hidden")) return;  // closed again
+            renderBusModal(bus, quick ? known : null);
         } catch (error) {
             showToast("error", "Error", "Could not load bus details: " + error.message);
         }
+    }
+
+    // `shown` is the bus the form was first filled with: a field the admin has
+    // already changed since then keeps the admin's value.
+    function renderBusModal(bus, shown = null) {
+        const setField = (id, value, before) => {
+            const field = document.getElementById(id);
+            if (field && (!shown || field.value === String(before ?? ""))) field.value = value ?? "";
+        };
+
+        document.getElementById("modalBusId").value = bus.bus_id;
+        document.getElementById("modalBusTitle").textContent = `Bus ${bus.bus_number}`;
+        document.getElementById("modalBusReg").textContent = bus.registration_number ? `Reg: ${bus.registration_number}` : "No registration number";
+
+        // Editable general fields (BUG-008)
+        setField("modalEditBusNumber", bus.bus_number, shown?.bus_number);
+        setField("modalEditBusReg", bus.registration_number, shown?.registration_number);
+        setField("modalEditBusStatus", bus.status || "active", shown?.status || "active");
+        setField("modalEditBusGender", bus.gender_restriction, shown?.gender_restriction);
+
+        const badge = document.getElementById("modalBusStatusBadge");
+        if (badge) {
+            badge.className = `px-2.5 py-1 rounded-full text-xs font-black inline-flex items-center gap-1.5 ${bus.trip_status === 'active' ? 'bg-ok/10 text-ok' : 'bg-surface text-ink-muted border border-line'}`;
+            badge.innerHTML = bus.trip_status === 'active' ? '<span class="w-1.5 h-1.5 rounded-full bg-ok inline-block shrink-0"></span>On a trip' : 'Not running';
+        }
+
+        document.getElementById("modalBusStudentCount").textContent = bus.student_count || 0;
+        document.getElementById("modalBusTravellingCount").textContent = bus.travelling_today_count || 0;
+
+        document.getElementById("modalBusDriverName").textContent = bus.driver_name || "Unassigned";
+        document.getElementById("modalBusDriverPhone").textContent = bus.driver_phone ? bus.driver_phone : "";
+        setField("modalBusDriverSelect", bus.driver_id, shown?.driver_id);
+        const openDriver = document.getElementById("modalBusOpenDriver");
+        openDriver.classList.toggle("hidden", !bus.driver_id);
+        openDriver.onclick = () => openDriverModal(bus.driver_id);
+
+        document.getElementById("modalBusRouteName").textContent = bus.route_name || "Unassigned";
+        setField("modalBusRouteSelect", bus.route_id, shown?.route_id);
+
+        // Render Assigned Students List
+        const studentsContainer = document.getElementById("modalBusStudentsList");
+        const students = bus.students || [];
+        if (bus.students === null) {
+            studentsContainer.innerHTML = `<div class="p-3 text-center text-slate-400">Loading students...</div>`;
+        } else if (students.length === 0) {
+            studentsContainer.innerHTML = `<div class="p-3 text-center text-slate-400">No students assigned to this bus.</div>`;
+        } else {
+            studentsContainer.innerHTML = students.map(s => `
+                <div class="py-1.5 flex items-center justify-between gap-2">
+                    <span class="font-bold text-slate-900">${escapeHtml(s.name)} (${escapeHtml(s.roll_number)})</span>
+                    <span class="text-[11px] text-slate-500 font-semibold">${escapeHtml(s.stop_name || 'No Stop')}</span>
+                </div>
+            `).join("");
+        }
+
+        // Hook Save General Props Button (BUG-008)
+        const btnGeneral = document.getElementById("btnSaveBusGeneralProps");
+        if (btnGeneral) {
+            btnGeneral.onclick = () => submitUpdateBusGeneralProps(bus.bus_id);
+        }
+
+        // Hook Driver and Route Save Buttons
+        const btnDriver = document.getElementById("btnSaveBusDriver");
+        if (btnDriver) {
+            btnDriver.onclick = async () => {
+                const newDriverId = document.getElementById("modalBusDriverSelect").value;
+                try {
+                    const saved = await apiRequest(`/admin/buses/${bus.bus_id}/assign-driver`, {
+                        method: "POST",
+                        body: { driver_id: newDriverId ? parseInt(newDriverId) : null }
+                    });
+                    showSaved(saved, "Driver Updated", newDriverId ? `Assigned driver to Bus ${bus.bus_number}` : `Bus ${bus.bus_number} has no driver now`);
+                    openBusModal(bus.bus_id);
+                    loadBuses();
+                } catch (e) {
+                    showToast("error", "Failed", e.message);
+                }
+            };
+        }
+
+        const btnRoute = document.getElementById("btnSaveBusRoute");
+        if (btnRoute) {
+            btnRoute.onclick = async () => {
+                const newRouteId = document.getElementById("modalBusRouteSelect").value;
+                try {
+                    await apiRequest(`/admin/buses/${bus.bus_id}/assign-route`, {
+                        method: "POST",
+                        body: { route_id: newRouteId ? parseInt(newRouteId) : null }
+                    });
+                    showToast("success", "Route Updated", `Assigned route to Bus ${bus.bus_number}`);
+                    openBusModal(bus.bus_id);
+                    loadBuses();
+                } catch (e) {
+                    showToast("error", "Failed", e.message);
+                }
+            };
+        }
+
+        document.getElementById("busDetailsModal")?.classList.remove("hidden");
     }
 
     async function submitUpdateBusGeneralProps(busId) {
         const busNumber = document.getElementById("modalEditBusNumber")?.value.trim();
         const regNumber = document.getElementById("modalEditBusReg")?.value.trim();
         const status = document.getElementById("modalEditBusStatus")?.value;
+        const genderRestriction = document.getElementById("modalEditBusGender")?.value || null;
 
         if (!busNumber) {
             showToast("error", "Validation", "Bus Number is required.");
@@ -884,7 +1266,8 @@
                 body: {
                     bus_number: busNumber,
                     registration_number: regNumber,
-                    status: status
+                    status: status,
+                    gender_restriction: genderRestriction
                 }
             });
             showToast("success", "Bus Updated", `Bus ${busNumber} properties updated successfully.`);
@@ -895,6 +1278,27 @@
         }
     }
 
+    function replaceCurrentBus() {
+        if (!currentViewingBusId) return;
+        const busId = currentViewingBusId;
+        document.getElementById("busDetailsModal")?.classList.add("hidden");
+        unlockScroll();
+        openBusReplacement(busId);
+    }
+
+    // Announcements, ready to move this bus's students to another bus.
+    async function openBusReplacement(busId) {
+        const template = document.getElementById("announcementTemplateSelect");
+        if (template) template.value = "TEMPLATE_B";
+        showSection("notifications");
+        await composerReady;  // it rebuilds the fields once the bus list is in
+        const source = document.getElementById("annFieldSourceBus");
+        if (!source) return;
+        source.value = String(busId);
+        previewAnnouncementText();
+        calculateAffectedStudents();
+    }
+
     async function submitAddBus(event) {
         event.preventDefault();
         const form = event.target;
@@ -902,19 +1306,21 @@
         const regNumber = form.registration_number.value.trim();
         const driverId = form.driver_id.value ? parseInt(form.driver_id.value) : null;
         const routeId = form.route_id.value ? parseInt(form.route_id.value) : null;
+        const genderRestriction = form.gender_restriction ? form.gender_restriction.value || null : null;
 
         try {
-            await apiRequest("/admin/buses", {
+            const saved = await apiRequest("/admin/buses", {
                 method: "POST",
                 body: {
                     bus_number: busNumber,
                     registration_number: regNumber,
                     driver_id: driverId,
                     route_id: routeId,
-                    status: "active"
+                    status: "active",
+                    gender_restriction: genderRestriction
                 }
             });
-            showToast("success", "Bus Added", `Bus ${busNumber} registered successfully.`);
+            showSaved(saved, "Bus Added", `Bus ${busNumber} registered successfully.`);
             document.getElementById("addBusModal")?.classList.add("hidden");
             form.reset();
             loadBuses();
@@ -944,10 +1350,9 @@
     async function loadDrivers() {
         const container = document.getElementById("driversList");
         if (!container) return;
-        container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">Loading drivers...</div>`;
 
         try {
-            const data = await apiRequest("/admin/drivers");
+            const data = await loadList(container, "/admin/drivers", `<div class="p-8 text-center text-xs text-slate-400">Loading drivers...</div>`, loadDrivers);
             cachedDrivers = data.drivers || [];
             renderDriversList(cachedDrivers);
         } catch (error) {
@@ -960,12 +1365,12 @@
         if (!container) return;
 
         if (drivers.length === 0) {
-            container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400 col-span-full">No drivers registered. Click "Add Driver" to create one.</div>`;
+            container.innerHTML = `<div class="kx-empty-card text-xs text-slate-400 col-span-full">No drivers registered. Click "Add Driver" to create one.</div>`;
             return;
         }
 
         container.innerHTML = drivers.map(d => `
-            <div class="bg-white border border-slate-200/90 rounded p-4 shadow-xs hover:border-brand/40 transition flex flex-col justify-between cursor-pointer" onclick="window.KambusAdmin.openDriverModal(${d.driver_id})">
+            <div class="kx-card kx-card-interactive p-4 flex flex-col justify-between" onclick="window.KambusAdmin.openDriverModal(${idArg(d.driver_id)})">
                 <div>
                     <div class="flex items-start justify-between gap-2">
                         <div>
@@ -973,7 +1378,7 @@
                             <p class="text-[11px] font-mono font-bold text-brand uppercase">${escapeHtml(d.driver_code)}</p>
                         </div>
                         <span class="px-2.5 py-0.5 rounded-full text-[10px] font-black inline-flex items-center gap-1 ${d.is_online ? 'bg-ok/10 text-ok' : 'bg-surface text-ink-muted border border-line'}">
-                            ${d.is_online ? '<span class="w-1.5 h-1.5 rounded-full bg-ok inline-block shrink-0"></span>ONLINE' : 'OFFLINE'}
+                            ${d.is_online ? '<span class="w-1.5 h-1.5 rounded-full bg-ok inline-block shrink-0"></span>Online' : 'Offline'}
                         </span>
                     </div>
 
@@ -992,10 +1397,10 @@
                 <div class="pt-3.5 mt-3.5 border-t border-slate-100 flex items-center justify-between text-xs">
                     <span class="text-slate-400 text-[11px]">License: ${escapeHtml(d.license_number || 'N/A')}</span>
                     <div class="flex items-center gap-1">
-                        <button type="button" onclick="event.stopPropagation(); window.KambusAdmin.openEditDriverModal(${d.driver_id})" class="text-slate-400 hover:text-brand p-1 transition" title="Edit Driver">
+                        <button type="button" onclick="event.stopPropagation(); window.KambusAdmin.openEditDriverModal(${idArg(d.driver_id)})" class="text-slate-400 hover:text-brand p-1 transition" title="Edit Driver">
                             <svg class="w-4 h-4 shrink-0" aria-hidden="true"><use href="icons.svg#icon-pen"/></svg>
                         </button>
-                        <button type="button" onclick="event.stopPropagation(); window.KambusAdmin.deleteDriver(${d.driver_id}, ${jsArg(d.name || d.driver_code)})" class="text-slate-300 hover:text-danger p-1 transition" title="Delete Driver">
+                        <button type="button" onclick="event.stopPropagation(); window.KambusAdmin.deleteDriver(${idArg(d.driver_id)}, ${jsArg(d.name || d.driver_code)})" class="text-slate-500 hover:text-danger p-1 transition" title="Delete Driver">
                             <svg class="w-4 h-4 shrink-0" aria-hidden="true"><use href="icons.svg#icon-trash"/></svg>
                         </button>
                     </div>
@@ -1004,46 +1409,72 @@
         `).join("");
     }
 
+    let viewingDriverId = null;
+
     async function openDriverModal(driverId) {
+        viewingDriverId = driverId;
         try {
+            // Open at once with what the list knows; the trip history follows.
+            const known = cachedDrivers.find(d => Number(d.driver_id) === Number(driverId));
+            if (known) renderDriverModal(driverId, { ...known, trip_history: null });
+            loadRecords("driver", driverId);
+
             const driver = await apiRequest(`/admin/drivers/${driverId}`);
-
-            document.getElementById("modalDriverName").textContent = driver.name || "Driver Profile";
-            document.getElementById("modalDriverCode").textContent = `Code: ${driver.driver_code}`;
-            document.getElementById("modalDriverPhone").textContent = driver.phone || "No phone";
-            document.getElementById("modalDriverBus").textContent = driver.bus_number ? `Assigned to Bus ${driver.bus_number} (${driver.route_name || 'No route'})` : "No Bus Assigned";
-
-            const editBtn = document.getElementById("modalEditDriverBtn");
-            if (editBtn) {
-                editBtn.onclick = () => {
-                    document.getElementById("driverDetailsModal")?.classList.add("hidden");
-                    openEditDriverModal(driverId);
-                };
-            }
-
-            // Trip history
-            const tripsContainer = document.getElementById("modalDriverTrips");
-            const trips = driver.trip_history || [];
-            if (trips.length === 0) {
-                tripsContainer.innerHTML = `<div class="p-3 text-center text-slate-400">No recorded trips.</div>`;
-            } else {
-                tripsContainer.innerHTML = trips.map(t => `
-                    <div class="p-2.5 flex items-center justify-between gap-2">
-                        <div>
-                            <span class="font-bold text-slate-800">Trip #${t.trip_id}</span>
-                            <p class="text-[11px] text-slate-400">${formatDateTime(t.started_at)}</p>
-                        </div>
-                        <span class="px-2 py-0.5 rounded text-[10px] font-bold ${t.status === 'completed' ? 'bg-slate-100 text-slate-700' : 'bg-ok/10 text-ok'}">
-                            ${t.status.toUpperCase()}
-                        </span>
-                    </div>
-                `).join("");
-            }
-
-            document.getElementById("driverDetailsModal")?.classList.remove("hidden");
+            if (viewingDriverId !== driverId) return;
+            if (known && document.getElementById("driverDetailsModal")?.classList.contains("hidden")) return;
+            renderDriverModal(driverId, driver);
         } catch (e) {
             showToast("error", "Error", "Could not load driver details: " + e.message);
         }
+    }
+
+    function renderDriverModal(driverId, driver) {
+        document.getElementById("modalDriverName").textContent = driver.name || "Driver Profile";
+        document.getElementById("modalDriverCode").textContent = `Code: ${driver.driver_code}`;
+        document.getElementById("modalDriverPhone").textContent = driver.phone || "No phone";
+        document.getElementById("modalDriverBus").textContent = driver.bus_number ? `Assigned to Bus ${driver.bus_number} (${driver.route_name || 'No route'})` : "No Bus Assigned";
+
+        document.getElementById("modalDriverLicense").textContent = `Licence: ${driver.license_number || "not entered"}`;
+        const openBus = document.getElementById("modalDriverOpenBus");
+        openBus.classList.toggle("hidden", !driver.bus_id);
+        openBus.onclick = () => {
+            document.getElementById("driverDetailsModal").classList.add("hidden");  // it lies above the bus window
+            openBusModal(driver.bus_id);
+        };
+
+        const editBtn = document.getElementById("modalEditDriverBtn");
+        if (editBtn) {
+            editBtn.onclick = () => {
+                document.getElementById("driverDetailsModal")?.classList.add("hidden");
+                openEditDriverModal(driverId);
+            };
+        }
+
+        // Trip history
+        const tripsContainer = document.getElementById("modalDriverTrips");
+        const trips = driver.trip_history || [];
+        if (driver.trip_history === null) {
+            tripsContainer.innerHTML = `<div class="p-3 text-center text-slate-400">Loading trips...</div>`;
+        } else if (trips.length === 0) {
+            tripsContainer.innerHTML = `<div class="p-3 text-center text-slate-400">No recorded trips.</div>`;
+        } else {
+            tripsContainer.innerHTML = trips.map(t => `
+                <div class="p-2.5 flex items-center justify-between gap-2">
+                    <div>
+                        <span class="font-bold text-slate-800">Trip #${escapeHtml(t.trip_id)}</span>
+                        <p class="text-[11px] text-slate-400">${formatDateTime(t.started_at)}</p>
+                    </div>
+                    <span class="flex items-center gap-2 shrink-0">
+                        <span class="px-2 py-0.5 rounded text-[10px] font-bold ${t.status === 'completed' ? 'bg-slate-100 text-slate-700' : 'bg-ok/10 text-ok'}">
+                            ${escapeHtml(t.status.toUpperCase())}
+                        </span>
+                        ${replayButton(t.trip_id)}
+                    </span>
+                </div>
+            `).join("");
+        }
+
+        document.getElementById("driverDetailsModal")?.classList.remove("hidden");
     }
 
     async function openEditDriverModal(driverId) {
@@ -1155,37 +1586,46 @@
 
         if (isPlatformSuperAdmin() && !getSelectedCampusId()) {
             cachedStudents = [];
-            container.innerHTML = `<div class="p-8 text-center text-xs text-amber-800 bg-amber-50/60 border border-amber-200/80 rounded font-semibold">No campus selected. Please select a campus from the top navigation to view student records.</div>`;
+            container.innerHTML = `<div class="p-8 text-center text-xs text-amber-800 bg-amber-50/60 border border-amber-200/80 rounded-xl font-semibold">No campus selected. Please select a campus from the top navigation to view student records.</div>`;
             return;
         }
 
         const search = document.getElementById("studentSearchInput")?.value.trim();
+        const statusFilter = document.getElementById("studentFilterStatus")?.value || "active";
         const busId = document.getElementById("studentFilterBus")?.value;
         const travelling = document.getElementById("studentFilterTravelling")?.value;
+        const reallocated = document.getElementById("studentFilterReallocated")?.value;
 
         let query = "/admin/students?";
         const params = [];
+        if (statusFilter) params.push(`status=${encodeURIComponent(statusFilter)}`);
         if (search) params.push(`search=${encodeURIComponent(search)}`);
         if (busId) params.push(`bus_id=${busId}`);
         if (travelling) params.push(`travelling=${travelling}`);
+        if (reallocated) params.push(`reallocated=${reallocated}`);
         query += params.join("&");
 
         try {
-            const data = await apiRequest(query);
+            const data = await loadList(container, query, null, loadStudents);
             const students = data.students || [];
             cachedStudents = students;
 
             if (students.length === 0) {
-                container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400 bg-white border border-slate-200/90 rounded">No students matching criteria.</div>`;
+                container.innerHTML = `<div class="kx-empty-card text-xs text-slate-400">No students match these filters</div>`;
                 return;
             }
 
             container.innerHTML = `
-                <div class="bg-white border border-slate-200/90 rounded overflow-hidden shadow-xs">
+                <div class="kx-table-card">
                     <div class="overflow-x-auto">
-                        <table class="w-full text-left text-xs border-collapse">
-                            <thead class="bg-slate-50 border-b border-slate-200/80 text-[11px] font-black text-slate-500 uppercase tracking-wider">
+                        <table class="w-full text-left text-xs border-collapse whitespace-nowrap">
+                            <thead>
                                 <tr>
+                                    <th class="w-10 text-center">
+                                        <label class="kx-check-hit" title="Select All Students">
+                                            <input type="checkbox" id="selectAllStudentsCheckbox" onchange="window.KambusAdmin.toggleSelectAllStudents(this.checked)" class="rounded cursor-pointer" style="border-color: var(--border);" aria-label="Select all students">
+                                        </label>
+                                    </th>
                                     <th class="p-3.5">Student</th>
                                     <th class="p-3.5">Roll No</th>
                                     <th class="p-3.5">Department</th>
@@ -1196,37 +1636,79 @@
                                     <th class="p-3.5 text-right">Actions</th>
                                 </tr>
                             </thead>
-                            <tbody class="divide-y divide-slate-100">
+                            <tbody>
                                 ${students.map(s => `
-                                    <tr class="hover:bg-slate-50/80 transition">
-                                        <td class="p-3.5">
-                                            <span class="font-bold text-slate-900">${escapeHtml(s.name)}</span>
-                                            <p class="text-[11px] text-slate-400 font-mono">${escapeHtml(s.phone)}</p>
-                                        </td>
-                                        <td class="p-3.5 font-mono font-bold text-brand uppercase">${escapeHtml(s.roll_number)}</td>
-                                        <td class="p-3.5 text-slate-600 font-semibold">${escapeHtml(s.department || '-')}</td>
-                                        <td class="p-3.5 capitalize text-slate-600 font-semibold">${escapeHtml(s.gender || '-')}</td>
-                                        <td class="p-3.5">
-                                            ${s.bus_number ? `<span class="px-2 py-0.5 bg-brand/10 border border-brand/20 rounded text-navy font-bold text-[11px]">Bus ${escapeHtml(s.bus_number)}</span>` : '<span class="text-slate-300">Unassigned</span>'}
+                                    <tr>
+                                        <td class="w-10 text-center" onclick="event.stopPropagation()">
+                                            <label class="kx-check-hit">
+                                                <input type="checkbox" class="student-select-chk rounded cursor-pointer" data-student-id="${escapeHtml(s.student_id)}" ${selectedStudentIds.has(s.student_id) ? 'checked' : ''} onchange="window.KambusAdmin.toggleStudentSelect(${idArg(s.student_id)}, this.checked)" style="border-color: var(--border);" aria-label="Select ${escapeHtml(s.name)}">
+                                            </label>
                                         </td>
                                         <td class="p-3.5">
-                                            ${s.stop_name ? `<span class="font-bold text-slate-700">${escapeHtml(s.stop_name)}</span>` : '<span class="text-slate-300">No Stop</span>'}
+                                            <span class="font-bold" style="color: var(--text);">${escapeHtml(s.name)}</span>
+                                            ${s.is_active === false ? '<span class="badge-pill badge-pill-danger ml-1.5" style="font-size: 10px; padding: 1px 6px;">Deactivated</span>' : ''}
+                                            <p class="text-[11px] font-mono" style="color: var(--text-muted);">${escapeHtml(s.phone)}</p>
+                                        </td>
+                                        <td class="p-3.5 font-mono font-bold uppercase" style="color: var(--navy-700);">${escapeHtml(s.roll_number)}</td>
+                                        <td class="p-3.5 font-medium" style="color: var(--text);">${escapeHtml(s.department || '-')}</td>
+                                        <td class="p-3.5 capitalize font-medium" style="color: var(--text);">${escapeHtml(s.gender || '-')}</td>
+                                        <td class="p-3.5">
+                                            ${s.bus_number ? `<span class="badge-pill badge-pill-info">Bus ${escapeHtml(s.bus_number)}</span>` : '<span style="color: var(--text-muted); opacity: 0.6;">Unassigned</span>'}
+                                            ${busTodayNote(s)}
                                         </td>
                                         <td class="p-3.5">
-                                            <span class="px-2 py-0.5 rounded-full text-[10px] font-black ${s.travelling_today ? 'bg-ok/10 text-ok' : 'bg-danger/10 text-danger'}">
+                                            ${s.stop_name ? `
+                                                <div>
+                                                    <span class="font-medium" style="color: var(--text);">${escapeHtml(s.stop_name)}</span>
+                                                    ${s.is_reallocated ? `
+                                                        <div class="mt-0.5">
+                                                            <span class="badge-pill inline-flex items-center gap-1 font-semibold" style="background-color: #FBF1DC; color: #8A5F0A; border: 1px solid #E8B04A; font-size: 10px; padding: 2px 6px;">
+                                                                <svg class="w-2.5 h-2.5 fill-current shrink-0" viewBox="0 0 16 16"><path d="M8 1a7 7 0 100 14A7 7 0 008 1zm0 2.5a.75.75 0 01.75.75v4a.75.75 0 01-1.5 0v-4A.75.75 0 018 3.5zm0 8a1 1 0 110-2 1 1 0 010 2z"/></svg>
+                                                                Extra Pickup ${s.source_bus_number ? `(From Bus ${escapeHtml(s.source_bus_number)})` : ''}
+                                                            </span>
+                                                        </div>
+                                                    ` : ''}
+                                                </div>
+                                            ` : '<span style="color: var(--text-muted); opacity: 0.6;">No Stop</span>'}
+                                        </td>
+                                        <td class="p-3.5">
+                                            <span class="badge-pill ${s.travelling_today ? 'badge-pill-success' : 'badge-pill-danger'}">
                                                 ${s.travelling_today ? 'Travelling' : 'Not Travelling'}
                                             </span>
                                         </td>
                                         <td class="p-3.5 text-right space-x-1">
-                                            <button type="button" onclick="window.KambusAdmin.openEditStudentModal(${Number(s.student_id)})" class="px-2.5 py-1 bg-slate-100 hover:bg-brand hover:text-white rounded-lg text-[11px] font-bold text-slate-700 transition">
-                                                Edit
+                                            <button type="button" onclick="window.KambusAdmin.openStudentFees(${Number(s.student_id)}, ${jsArg(s.name)}, ${jsArg(s.roll_number)})" class="btn-secondary" style="padding: 4px 10px; font-size: 11px;">
+                                                Fees
                                             </button>
-                                            <button type="button" onclick="window.KambusAdmin.openAssignStudentModal(${s.student_id}, ${jsArg(s.name)}, ${s.bus_id || 'null'}, ${s.stop_id || 'null'})" class="px-2.5 py-1 bg-slate-100 hover:bg-brand hover:text-white rounded-lg text-[11px] font-bold text-slate-700 transition">
-                                                Assign
-                                            </button>
-                                            <button type="button" onclick="window.KambusAdmin.deleteStudent(${s.student_id}, ${jsArg(s.roll_number)})" class="p-1 text-slate-300 hover:text-danger transition" title="Delete Student">
-                                                <svg class="w-4 h-4 shrink-0" aria-hidden="true"><use href="icons.svg#icon-trash"/></svg>
-                                            </button>
+                                            ${s.is_active === false ? `
+                                                <button type="button" onclick="window.KambusAdmin.reactivateStudent(${Number(s.student_id)}, ${jsArg(s.roll_number)})" class="btn-secondary" style="padding: 4px 10px; font-size: 11px; border-color: #256B4C; color: #256B4C; background-color: #E4F2EB;" title="Reactivate Student">
+                                                    Reactivate
+                                                </button>
+                                                <button type="button" onclick="window.KambusAdmin.permanentlyDeleteStudent(${Number(s.student_id)}, ${jsArg(s.roll_number)})" class="btn-secondary" style="padding: 4px 10px; font-size: 11px; border-color: #B02A34; color: #B02A34; background-color: #FBE6E7;" title="Permanent Delete">
+                                                    Permanent Delete
+                                                </button>
+                                            ` : `
+                                                <button type="button" onclick="window.KambusAdmin.openEditStudentModal(${Number(s.student_id)})" class="btn-secondary" style="padding: 4px 10px; font-size: 11px;">
+                                                    Edit
+                                                </button>
+                                                ${s.is_reallocated ? `
+                                                    ${s.source_bus_id ? `
+                                                        <button type="button" onclick="window.KambusAdmin.revertStudentToOriginal(${idArg(s.student_id)})" class="btn-secondary" style="padding: 4px 10px; font-size: 11px; border-color: #4A6F79; color: #4A6F79; background-color: #E8EFF1;" title="One-click revert back to original Bus ${escapeHtml(s.source_bus_number || s.source_bus_id)} and stop">
+                                                            Revert
+                                                        </button>
+                                                    ` : ''}
+                                                    <button type="button" onclick="window.KambusAdmin.openNormalizeStopModal(${idArg(s.student_id)}, ${jsArg(s.name)}, ${idArg(s.bus_id)}, ${idArg(s.stop_id)})" class="btn-secondary" style="padding: 4px 10px; font-size: 11px; border-color: #E8B04A; color: #8A5F0A; background-color: #FBF1DC;" title="Revert to original or assign a different stop on this bus route">
+                                                        Normalize
+                                                    </button>
+                                                ` : `
+                                                    <button type="button" onclick="window.KambusAdmin.openAssignStudentModal(${idArg(s.student_id)}, ${jsArg(s.name)}, ${idArg(s.bus_id)}, ${idArg(s.stop_id)})" class="btn-secondary" style="padding: 4px 10px; font-size: 11px;">
+                                                        Assign
+                                                    </button>
+                                                `}
+                                                <button type="button" onclick="window.KambusAdmin.deleteStudent(${idArg(s.student_id)}, ${jsArg(s.roll_number)})" class="p-1 hover:text-danger transition inline-flex items-center" title="Deactivate Student" style="color: var(--text-muted);">
+                                                    <svg class="w-4 h-4 shrink-0" aria-hidden="true"><use href="icons.svg#icon-trash"/></svg>
+                                                </button>
+                                            `}
                                         </td>
                                     </tr>
                                 `).join("")}
@@ -1235,50 +1717,319 @@
                     </div>
                 </div>
             `;
+            updateBulkStudentToolbar();
         } catch (error) {
             container.innerHTML = `<div class="p-8 text-center text-xs text-red-500">Failed to load students: ${escapeHtml(error.message)}</div>`;
         }
     }
 
-    async function openAssignStudentModal(studentId, name, currentBusId, currentStopId) {
+    function toggleStudentSelect(studentId, isChecked) {
+        if (isChecked) {
+            selectedStudentIds.add(studentId);
+        } else {
+            selectedStudentIds.delete(studentId);
+        }
+        updateBulkStudentToolbar();
+    }
+
+    function toggleSelectAllStudents(isChecked) {
+        if (isChecked) {
+            cachedStudents.forEach(s => selectedStudentIds.add(s.student_id));
+        } else {
+            selectedStudentIds.clear();
+        }
+        document.querySelectorAll(".student-select-chk").forEach(chk => {
+            chk.checked = isChecked;
+        });
+        updateBulkStudentToolbar();
+    }
+
+    function clearStudentSelection() {
+        selectedStudentIds.clear();
+        const masterChk = document.getElementById("selectAllStudentsCheckbox");
+        if (masterChk) masterChk.checked = false;
+        document.querySelectorAll(".student-select-chk").forEach(chk => {
+            chk.checked = false;
+        });
+        updateBulkStudentToolbar();
+    }
+
+    function updateBulkStudentToolbar() {
+        const toolbar = document.getElementById("bulkStudentToolbar");
+        const countEl = document.getElementById("bulkStudentCount");
+        const masterChk = document.getElementById("selectAllStudentsCheckbox");
+        const count = selectedStudentIds.size;
+
+        if (masterChk && cachedStudents.length > 0) {
+            masterChk.checked = count > 0 && count === cachedStudents.length;
+            masterChk.indeterminate = count > 0 && count < cachedStudents.length;
+        }
+
+        if (toolbar) {
+            if (count > 0) {
+                toolbar.classList.remove("hidden");
+                if (countEl) countEl.textContent = `${count} student${count === 1 ? '' : 's'} selected`;
+            } else {
+                toolbar.classList.add("hidden");
+            }
+        }
+    }
+
+    async function openBulkAssignBusModal() {
+        if (selectedStudentIds.size === 0) {
+            showToast("warning", "No Selection", "Please select at least one student to reassign.");
+            return;
+        }
+
+        const countEl = document.getElementById("bulkAssignStudentCount");
+        if (countEl) countEl.textContent = selectedStudentIds.size;
+
+        const subtitleEl = document.getElementById("bulkAssignSubtitle");
+        if (subtitleEl) subtitleEl.textContent = `Reassigning ${selectedStudentIds.size} student${selectedStudentIds.size === 1 ? '' : 's'} to a target bus`;
+
+        const alertEl = document.getElementById("bulkAssignResultAlert");
+        if (alertEl) {
+            alertEl.className = "hidden p-3 rounded-lg border text-xs";
+            alertEl.innerHTML = "";
+        }
+
+        const busSelect = document.getElementById("bulkAssignBusSelect");
+        if (busSelect) {
+            busSelect.innerHTML = `<option value="">Loading buses...</option>`;
+            try {
+                if (cachedBuses.length === 0) {
+                    const data = await cachedGet("/admin/buses");
+                    cachedBuses = data.buses || [];
+                }
+                const activeBuses = cachedBuses.filter(b => b.is_active !== false && b.status !== "inactive");
+                if (activeBuses.length === 0) {
+                    busSelect.innerHTML = `<option value="">No active buses available</option>`;
+                } else {
+                    busSelect.innerHTML = `<option value="">Choose Target Bus</option>` + activeBuses.map(b => {
+                        let restrLabel = "Mixed / Unrestricted";
+                        if (b.gender_restriction === "girls_only") restrLabel = "Girls Only";
+                        else if (b.gender_restriction === "boys_only") restrLabel = "Boys Only";
+                        return `<option value="${escapeHtml(b.bus_id)}">Bus ${escapeHtml(b.bus_number)} (${escapeHtml(b.route_name || 'No Route')}) — [${restrLabel}]</option>`;
+                    }).join("");
+                }
+            } catch (err) {
+                busSelect.innerHTML = `<option value="">Error loading buses</option>`;
+            }
+        }
+
+        const previewContainer = document.getElementById("bulkAssignStudentsPreview");
+        if (previewContainer) {
+            const selectedStudents = cachedStudents.filter(s => selectedStudentIds.has(s.student_id));
+            previewContainer.innerHTML = selectedStudents.map(s => `
+                <div class="py-1.5 flex items-center justify-between gap-2">
+                    <div class="flex items-center gap-1.5 min-w-0">
+                        <span class="font-bold text-slate-900 truncate">${escapeHtml(s.name)}</span>
+                        <span class="font-mono text-[10px] text-brand uppercase font-bold shrink-0">${escapeHtml(s.roll_number)}</span>
+                    </div>
+                    <div class="flex items-center gap-1.5 shrink-0">
+                        <span class="px-1.5 py-0.5 rounded text-[10px] font-semibold ${s.gender === 'female' ? 'bg-pink-50 text-pink-700' : s.gender === 'male' ? 'bg-blue-50 text-blue-700' : 'bg-slate-100 text-slate-600'}">${escapeHtml(s.gender || 'unspecified')}</span>
+                        <span class="text-slate-400 text-[10px]">${s.bus_number ? `Bus ${escapeHtml(s.bus_number)}` : 'Unassigned'}</span>
+                    </div>
+                </div>
+            `).join("");
+        }
+
+        document.getElementById("bulkAssignBusModal")?.classList.remove("hidden");
+    }
+
+    async function submitBulkAssignBus(event) {
+        event.preventDefault();
+        const busSelect = document.getElementById("bulkAssignBusSelect");
+        const busId = busSelect?.value;
+        const submitBtn = document.getElementById("btnSubmitBulkAssign");
+        const alertEl = document.getElementById("bulkAssignResultAlert");
+
+        if (!busId) {
+            showToast("warning", "Select Bus", "Please choose a target bus.");
+            return;
+        }
+
+        if (selectedStudentIds.size === 0) {
+            showToast("warning", "No Selection", "No students selected.");
+            return;
+        }
+
+        const studentIds = Array.from(selectedStudentIds);
+        try {
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.textContent = "Reassigning...";
+            }
+            if (alertEl) {
+                alertEl.classList.add("hidden");
+                alertEl.innerHTML = "";
+            }
+
+            const res = await apiRequest("/admin/students/bulk-reassign-bus", {
+                method: "POST",
+                body: {
+                    student_ids: studentIds,
+                    bus_id: parseInt(busId)
+                }
+            });
+
+            if (res.failure_count === 0) {
+                showToast("success", "Bulk Reassignment Complete", `${res.success_count} student${res.success_count === 1 ? '' : 's'} assigned to Bus ${res.target_bus_number}.`);
+                document.getElementById("bulkAssignBusModal")?.classList.add("hidden");
+                clearStudentSelection();
+                loadStudents();
+            } else {
+                const failDetails = res.failed.map(f => `<li><strong>${escapeHtml(f.name)} (${escapeHtml(f.roll_number)})</strong>: ${escapeHtml(f.reason)}</li>`).join("");
+                if (alertEl) {
+                    alertEl.className = "p-3 rounded-lg border text-xs bg-amber-50 text-amber-900 border-amber-200 block space-y-1.5";
+                    alertEl.innerHTML = `
+                        <div class="font-bold flex items-center gap-1.5">
+                            <svg class="w-4 h-4 text-warn shrink-0" aria-hidden="true"><use href="icons.svg#icon-alert"/></svg>
+                            <span>${res.success_count} succeeded, ${res.failure_count} skipped due to restrictions:</span>
+                        </div>
+                        <ul class="list-disc pl-4 space-y-1 text-[11px] text-amber-800">
+                            ${failDetails}
+                        </ul>
+                    `;
+                }
+                showToast("warning", "Partial Reassignment", `${res.success_count} student(s) reassigned, ${res.failure_count} skipped.`);
+                clearStudentSelection();
+                loadStudents();
+            }
+        } catch (e) {
+            if (alertEl) {
+                alertEl.className = "p-3 rounded-lg border text-xs bg-danger/10 text-danger border-danger/20 block";
+                alertEl.textContent = e.message || "Failed to reassign students";
+            }
+            showToast("error", "Reassignment Failed", e.message);
+        } finally {
+            if (submitBtn) {
+                submitBtn.disabled = false;
+                submitBtn.textContent = "Apply Reassignment";
+            }
+        }
+    }
+
+    function onAssignBusChanged() {
+        const busSelect = document.getElementById("assignStudentBusSelect");
+        const stopSelect = document.getElementById("assignStudentStopSelect");
+        if (!busSelect || !stopSelect) return;
+        const selectedBusId = parseInt(busSelect.value);
+        const selectedBus = (cachedBuses || []).find(b => b.bus_id === selectedBusId);
+        const currentVal = stopSelect.value;
+
+        let filteredStops = cachedStops || [];
+        if (selectedBus && selectedBus.route_id) {
+            filteredStops = (cachedStops || []).filter(s => s.route_id === selectedBus.route_id);
+        }
+        stopSelect.innerHTML = `<option value="">No stop</option>` +
+            filteredStops.map(s => `<option value="${escapeHtml(s.stop_id)}">${escapeHtml(s.name)} (${escapeHtml(s.route_name || 'Route ' + s.route_id)})</option>`).join("");
+        if (currentVal && filteredStops.some(s => String(s.stop_id) === String(currentVal))) {
+            stopSelect.value = currentVal;
+        }
+    }
+
+    async function openAssignStudentModal(studentId, name, currentBusId, currentStopId, isNormalize = false) {
         document.getElementById("assignStudentId").value = studentId;
-        document.getElementById("assignStudentName").textContent = `Assigning for: ${name}`;
+        const isNormEl = document.getElementById("assignIsNormalize");
+        if (isNormEl) isNormEl.value = isNormalize ? "true" : "false";
+        document.getElementById("assignStudentName").textContent = `Student: ${name}`;
+
+        const student = (cachedStudents || []).find(s => s.student_id === studentId);
+        const isRealloc = isNormalize || Boolean(student && student.is_reallocated);
+
+        const titleEl = document.getElementById("assignStudentModalTitle");
+        const submitBtn = document.getElementById("assignStudentSubmitBtn");
+        const noticeEl = document.getElementById("assignStudentReallocatedNotice");
+
+        if (isRealloc) {
+            if (titleEl) titleEl.textContent = "Normalize Student Stop";
+            if (submitBtn) submitBtn.textContent = "Normalize Stop";
+            if (noticeEl) {
+                const stopRouteText = student && student.stop_route_name ? ` (${escapeHtml(student.stop_route_name)})` : "";
+                const busNum = student && student.bus_number ? `Bus ${escapeHtml(student.bus_number)}` : "the assigned bus";
+                const origBusLabel = student && (student.source_bus_number || student.source_bus_id)
+                    ? `Bus ${escapeHtml(student.source_bus_number || student.source_bus_id)}`
+                    : null;
+                const origStopLabel = escapeHtml(student?.stop_name || "Original Stop");
+                const revertBtnHtml = origBusLabel
+                    ? `<button type="button" onclick="window.KambusAdmin.revertStudentToOriginal(${Number(studentId)})" style="width:100%;margin-top:8px;padding:8px 12px;border-radius:8px;border:none;background:#4A6F79;color:#ffffff;font-weight:700;font-size:12px;cursor:pointer;">Revert to Original (${origBusLabel} ? ${origStopLabel})</button>
+                       <div style="margin-top:6px;text-align:center;font-size:10px;color:#8A5F0A;font-weight:600;">Or choose a different official stop on ${busNum} below:</div>`
+                    : "";
+                noticeEl.innerHTML = `<div><strong>Extra Pickup Active:</strong> Currently an extra pickup at <em>${origStopLabel}${stopRouteText}</em> on <strong>${busNum}</strong>.</div>${revertBtnHtml}`;
+                noticeEl.classList.remove("hidden");
+            }
+        } else {
+            if (titleEl) titleEl.textContent = "Assign Bus & Stop";
+            if (submitBtn) submitBtn.textContent = "Save Assignment";
+            if (noticeEl) noticeEl.classList.add("hidden");
+        }
 
         await Promise.all([loadBusesDropdown(), loadStopsDropdown()]);
 
         const busSelect = document.getElementById("assignStudentBusSelect");
-        const stopSelect = document.getElementById("assignStudentStopSelect");
+        if (busSelect && currentBusId) {
+            busSelect.value = currentBusId;
+            onAssignBusChanged();
+        }
 
-        if (busSelect && currentBusId) busSelect.value = currentBusId;
+        const stopSelect = document.getElementById("assignStudentStopSelect");
         if (stopSelect && currentStopId) stopSelect.value = currentStopId;
 
         document.getElementById("assignStudentModal")?.classList.remove("hidden");
     }
 
+    function openNormalizeStopModal(studentId, name, currentBusId, currentStopId) {
+        openAssignStudentModal(studentId, name, currentBusId, currentStopId, true);
+    }
+
+    async function revertStudentToOriginal(studentId) {
+        try {
+            const res = await apiRequest(`/admin/students/${studentId}/normalize-stop`, {
+                method: "POST",
+                body: { revert_to_original: true }
+            });
+            document.getElementById("assignStudentModal")?.classList.add("hidden");
+            showToast("success", "Reverted to Original", res?.message || "Student restored to their original home bus and stop.");
+            loadStudents();
+        } catch (e) {
+            showToast("error", "Revert Failed", e.message);
+        }
+    }
+
     async function submitAssignStudent(event) {
         event.preventDefault();
         const studentId = document.getElementById("assignStudentId").value;
+        const isNormalize = document.getElementById("assignIsNormalize")?.value === "true";
         const busId = document.getElementById("assignStudentBusSelect").value;
         const stopId = document.getElementById("assignStudentStopSelect").value;
 
         try {
-            await apiRequest(`/admin/students/${studentId}/bus`, {
-                method: "PATCH",
-                body: { bus_id: busId ? parseInt(busId) : null }
-            });
-
-            if (stopId) {
-                await apiRequest(`/admin/students/${studentId}/stop`, {
-                    method: "PATCH",
+            if (isNormalize && stopId) {
+                await apiRequest(`/admin/students/${studentId}/normalize-stop`, {
+                    method: "POST",
                     body: { stop_id: parseInt(stopId) }
                 });
+                showToast("success", "Student Normalized", "Student has been assigned to the route stop. The extra pickup badge has been cleared.");
+            } else {
+                await apiRequest(`/admin/students/${studentId}/bus`, {
+                    method: "PATCH",
+                    body: { bus_id: busId ? parseInt(busId) : null }
+                });
+
+                if (stopId) {
+                    await apiRequest(`/admin/students/${studentId}/stop`, {
+                        method: "PATCH",
+                        body: { stop_id: parseInt(stopId) }
+                    });
+                }
+                showToast("success", "Assigned", "Student bus and stop assignments updated.");
             }
 
-            showToast("success", "Assigned", "Student bus and stop assignments updated.");
             document.getElementById("assignStudentModal")?.classList.add("hidden");
             loadStudents();
         } catch (e) {
-            showToast("error", "Assignment Failed", e.message);
+            showToast("error", isNormalize ? "Normalization Failed" : "Assignment Failed", e.message);
         }
     }
 
@@ -1342,9 +2093,10 @@
         const password = form.password.value;
         const busId = form.bus_id.value ? parseInt(form.bus_id.value) : null;
         const stopId = form.stop_id.value ? parseInt(form.stop_id.value) : null;
+        const feePlanId = form.fee_plan_id.value;
 
         try {
-            await apiRequest("/admin/students", {
+            const created = await apiRequest("/admin/students", {
                 method: "POST",
                 body: {
                     name,
@@ -1354,12 +2106,18 @@
                     phone,
                     password,
                     bus_id: busId,
-                    stop_id: stopId
+                    stop_id: stopId,
+                    ...(feePlanId ? { fee_plan_id: Number(feePlanId), fee_due_date: form.fee_due_date.value } : {})
                 }
             });
-            showToast("success", "Student Created", `Student ${rollNumber} created.`);
             document.getElementById("addStudentModal")?.classList.add("hidden");
             form.reset();
+            if (created.fee) {
+                feesById.set(created.fee.id, created.fee);
+                openFeePayment(created.fee.id, true);
+            } else {
+                showToast("success", "Student Created", `Student ${rollNumber} created.`);
+            }
             loadStudents();
             loadDashboard();
         } catch (e) {
@@ -1368,15 +2126,57 @@
     }
 
     async function deleteStudent(studentId, rollNumber) {
-        const confirmed = await confirm(`Are you sure you want to delete student ${rollNumber}?`);
+        const confirmed = await confirm(
+            `Deactivate student ${rollNumber}? They will be removed from active lists and blocked from logging in, while keeping their roll number, phone, and email reserved. You can reactivate or permanently delete them under Deactivated Students.`
+        );
         if (!confirmed) return;
         try {
-            await apiRequest(`/admin/students/${studentId}`, { method: "DELETE" });
-            showToast("info", "Deleted", `Student ${rollNumber} removed.`);
+            const res = await apiRequest(`/admin/students/${studentId}`, { method: "DELETE" });
+            selectedStudentIds.delete(studentId);
+            const action = res?.action || "deactivated";
+            if (action === "deleted") {
+                showToast("success", "Student Deleted", res?.message || `Student ${rollNumber} deleted.`);
+            } else {
+                showToast("info", "Student Deactivated", res?.message || `Student ${rollNumber} deactivated.`);
+            }
             loadStudents();
             loadDashboard();
         } catch (e) {
-            showToast("error", "Delete Failed", e.message);
+            showToast("error", "Delete Failed", e?.message || "Failed to deactivate student.");
+        }
+    }
+
+    async function reactivateStudent(studentId, rollNumber) {
+        const confirmed = await confirm(`Reactivate student ${rollNumber}? They will regain access to login and active lists.`);
+        if (!confirmed) return;
+        try {
+            const res = await apiRequest(`/admin/students/${studentId}/reactivate`, { method: "POST" });
+            showToast("success", "Student Reactivated", res?.message || `Student ${rollNumber} reactivated.`);
+            loadStudents();
+            loadDashboard();
+        } catch (e) {
+            showToast("error", "Reactivate Failed", e?.message || "Failed to reactivate student.");
+        }
+    }
+
+    async function permanentlyDeleteStudent(studentId, rollNumber) {
+        const confirmed = await confirm(
+            `Permanently delete student ${rollNumber}? This also deletes their complaints, messages and requests, and frees their roll number, phone and email. It cannot be undone.`
+        );
+        if (!confirmed) return;
+        try {
+            const res = await apiRequest(`/admin/students/${studentId}/permanent`, { method: "DELETE" });
+            selectedStudentIds.delete(studentId);
+            const action = res?.action || "deleted";
+            showToast(
+                action === "deleted" ? "success" : "info",
+                action === "deleted" ? "Permanently Deleted" : "Updated",
+                res?.message || `Student ${rollNumber} permanently deleted.`
+            );
+            loadStudents();
+            loadDashboard();
+        } catch (e) {
+            showToast("error", "Permanent Delete Failed", e?.message || "Failed to permanently delete student.");
         }
     }
 
@@ -1394,13 +2194,13 @@
         const container = document.getElementById("parentsList");
         if (!container) return;
 
-        const activeCampusId = isPlatformSuperAdmin() ? getSelectedCampusId() : (currentUser?.campus_id || 1);
+        const activeCampusId = isPlatformSuperAdmin() ? getSelectedCampusId() : (getJwtPayload()?.campus_id || 1);
         const activeCampus = (cachedCampuses || []).find(c => c.id === activeCampusId);
         if (activeCampus && (activeCampus.campus_type === 'college' || activeCampus.type === 'college')) {
             container.innerHTML = `
                 <div class="p-8 text-center bg-white border border-slate-200/90 rounded-lg shadow-2xs">
                     <div class="w-12 h-12 mx-auto mb-3 rounded-full bg-blue-50 text-blue-600 flex items-center justify-center font-bold text-2xl">
-                        🎓
+                        <svg class="w-6 h-6 shrink-0" aria-hidden="true"><use href="icons.svg#icon-user-graduate"/></svg>
                     </div>
                     <h3 class="text-sm font-bold text-navy mb-1.5">Parent Portal Not Applicable for Colleges</h3>
                     <p class="text-xs text-ink-muted max-w-md mx-auto leading-relaxed">
@@ -1425,12 +2225,12 @@
         }
 
         try {
-            const data = await apiRequest(query);
+            const data = await loadList(container, query, null, loadParents);
             const parents = data.parents || [];
             cachedParents = parents;
 
             if (parents.length === 0) {
-                container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400 bg-white border border-slate-200/90 rounded">No parents matching criteria.</div>`;
+                container.innerHTML = `<div class="kx-empty-card text-xs text-slate-400">No parents matching criteria.</div>`;
                 return;
             }
 
@@ -1451,7 +2251,7 @@
                                 ${parents.map(p => {
                                     const isExpanded = expandedParentIds.has(p.id);
                                     return `
-                                    <tr class="hover:bg-slate-50/80 transition" id="parent-row-${p.id}">
+                                    <tr class="hover:bg-slate-50/80 transition" id="parent-row-${escapeHtml(p.id)}">
                                         <td class="p-3.5">
                                             <span class="font-bold text-slate-900">${escapeHtml(p.name)}</span>
                                             <p class="text-[11px] text-slate-400 font-mono">${escapeHtml(p.login_id || '-')}</p>
@@ -1459,22 +2259,25 @@
                                         <td class="p-3.5 font-mono font-semibold text-slate-700">${escapeHtml(p.phone)}</td>
                                         <td class="p-3.5 text-slate-600">${escapeHtml(p.email || '-')}</td>
                                         <td class="p-3.5">
-                                            <span id="parent-child-count-badge-${p.id}" class="px-2 py-0.5 rounded-full text-[10px] font-black ${p.linked_children_count > 0 ? 'bg-ok/10 text-ok' : 'bg-slate-100 text-slate-500'}">
+                                            <span id="parent-child-count-badge-${escapeHtml(p.id)}" class="px-2 py-0.5 rounded-full text-[10px] font-black ${p.linked_children_count > 0 ? 'bg-ok/10 text-ok' : 'bg-slate-100 text-slate-500'}">
                                                 ${p.linked_children_count} child${p.linked_children_count === 1 ? '' : 'ren'}
                                             </span>
                                         </td>
                                         <td class="p-3.5 text-right space-x-1">
-                                            <button type="button" onclick="window.KambusAdmin.toggleParentChildren(${p.id}, ${jsArg(p.name)})" class="px-2.5 py-1 bg-slate-100 hover:bg-navy hover:text-white rounded text-[11px] font-bold text-slate-700 transition">
+                                            <button type="button" onclick="window.KambusAdmin.openEditParentModal(${idArg(p.id)})" class="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 rounded text-[11px] font-bold text-slate-700 transition" title="Edit Parent Profile">
+                                                Edit
+                                            </button>
+                                            <button type="button" onclick="window.KambusAdmin.toggleParentChildren(${idArg(p.id)}, ${jsArg(p.name)})" class="px-2.5 py-1 bg-slate-100 hover:bg-navy hover:text-white rounded text-[11px] font-bold text-slate-700 transition">
                                                 ${isExpanded ? 'Hide Children' : 'Children'}
                                             </button>
-                                            <button type="button" onclick="window.KambusAdmin.openLinkChildModal(${p.id}, ${jsArg(p.name)})" class="px-2.5 py-1 bg-brand hover:bg-brandDark text-white rounded text-[11px] font-bold transition">
+                                            <button type="button" onclick="window.KambusAdmin.openLinkChildModal(${idArg(p.id)}, ${jsArg(p.name)})" class="px-2.5 py-1 bg-brand hover:bg-brandDark text-white rounded text-[11px] font-bold transition">
                                                 Link Child
                                             </button>
                                         </td>
                                     </tr>
-                                    <tr id="parent-children-row-${p.id}" class="${isExpanded ? '' : 'hidden'} bg-slate-50/70 border-b border-slate-200">
+                                    <tr id="parent-children-row-${escapeHtml(p.id)}" class="${isExpanded ? '' : 'hidden'} bg-slate-50/70 border-b border-slate-200">
                                         <td colspan="5" class="p-3 sm:px-6">
-                                            <div id="parent-children-container-${p.id}" class="space-y-2">
+                                            <div id="parent-children-container-${escapeHtml(p.id)}" class="space-y-2">
                                                 ${isExpanded ? '<div class="text-slate-400 text-xs py-2">Loading children...</div>' : ''}
                                             </div>
                                         </td>
@@ -1536,7 +2339,7 @@
                 container.innerHTML = `
                     <div class="flex items-center justify-between p-3 bg-white border border-slate-200 rounded text-xs">
                         <span class="text-slate-400">No children linked to this parent yet.</span>
-                        <button type="button" onclick="window.KambusAdmin.openLinkChildModal(${parentId}, ${jsArg(parentName)})" class="text-brand font-semibold hover:underline">
+                        <button type="button" onclick="window.KambusAdmin.openLinkChildModal(${idArg(parentId)}, ${jsArg(parentName)})" class="text-brand font-semibold hover:underline">
                             + Link a Student
                         </button>
                     </div>
@@ -1548,7 +2351,7 @@
                 <div class="bg-white border border-slate-200 rounded overflow-hidden">
                     <div class="px-3 py-2 bg-slate-100/80 border-b border-slate-200 flex items-center justify-between">
                         <span class="text-[11px] font-black text-slate-600 uppercase tracking-wider">Linked Children (${children.length})</span>
-                        <button type="button" onclick="window.KambusAdmin.openLinkChildModal(${parentId}, ${jsArg(parentName)})" class="text-[11px] text-brand font-bold hover:underline">
+                        <button type="button" onclick="window.KambusAdmin.openLinkChildModal(${idArg(parentId)}, ${jsArg(parentName)})" class="text-[11px] text-brand font-bold hover:underline">
                             + Link Another Child
                         </button>
                     </div>
@@ -1560,7 +2363,7 @@
                                     <span class="ml-2 font-mono font-bold text-brand uppercase text-[11px]">${escapeHtml(c.roll_number)}</span>
                                     <span class="ml-2 px-1.5 py-0.5 bg-slate-100 text-slate-600 rounded text-[10px] font-semibold">${escapeHtml(c.relationship_type || 'Child')}</span>
                                 </div>
-                                <button type="button" onclick="window.KambusAdmin.unlinkChild(${parentId}, ${c.student_id}, ${jsArg(c.name || c.roll_number)}, ${jsArg(parentName)})" class="px-2 py-1 text-danger hover:bg-danger/10 rounded font-semibold text-[11px] transition">
+                                <button type="button" onclick="window.KambusAdmin.unlinkChild(${idArg(parentId)}, ${idArg(c.student_id)}, ${jsArg(c.name || c.roll_number)}, ${jsArg(parentName)})" class="px-2 py-1 text-danger hover:bg-danger/10 rounded font-semibold text-[11px] transition">
                                     Unlink
                                 </button>
                             </div>
@@ -1595,9 +2398,9 @@
         if (isPlatformSuperAdmin()) {
             if (campusRow) campusRow.classList.remove("hidden");
             if (campusSelect) {
-                campusSelect.innerHTML = `<option value="">-- Select Campus --</option>` +
+                campusSelect.innerHTML = `<option value="">Select Campus</option>` +
                     (cachedCampuses || []).filter(c => c.is_active !== false).map(c =>
-                        `<option value="${c.id}">${escapeHtml(c.name)} (ID: ${c.id})</option>`
+                        `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (ID: ${escapeHtml(c.id)})</option>`
                     ).join("");
                 const activeId = getSelectedCampusId();
                 if (activeId) campusSelect.value = String(activeId);
@@ -1685,6 +2488,84 @@
         }
     }
 
+    function openEditParentModal(parentId) {
+        const parent = cachedParents.find(p => p.id === parentId);
+        if (!parent) return;
+
+        const errorEl = document.getElementById("editParentError");
+        if (errorEl) {
+            errorEl.classList.add("hidden");
+            errorEl.textContent = "";
+        }
+
+        document.getElementById("editParentId").value = parent.id;
+        document.getElementById("editParentLoginId").textContent = `ID: ${parent.login_id || '-'}`;
+        document.getElementById("editParentName").value = parent.name || "";
+        document.getElementById("editParentPhone").value = parent.phone || "";
+        document.getElementById("editParentEmail").value = parent.email || "";
+        document.getElementById("editParentPassword").value = "";
+
+        document.getElementById("editParentModal")?.classList.remove("hidden");
+    }
+
+    async function submitEditParent(event) {
+        event.preventDefault();
+        const form = event.target;
+        const parentId = form.parent_id.value;
+        const name = form.name.value.trim();
+        const phone = form.phone.value.trim();
+        const email = form.email.value.trim();
+        const password = form.password.value;
+        const errorEl = document.getElementById("editParentError");
+        const submitBtn = document.getElementById("btnSubmitEditParent");
+
+        if (!name || !phone) {
+            if (errorEl) {
+                errorEl.textContent = "Name and phone number are required.";
+                errorEl.classList.remove("hidden");
+            }
+            return;
+        }
+
+        const body = {
+            name,
+            phone,
+            email: email || null
+        };
+        if (password) {
+            body.password = password;
+        }
+
+        try {
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.textContent = "Saving...";
+            }
+            if (errorEl) errorEl.classList.add("hidden");
+
+            await apiRequest(`/admin/parents/${parentId}`, {
+                method: "PATCH",
+                body
+            });
+
+            showToast("success", "Parent Updated", `Parent ${name} profile updated successfully.`);
+            document.getElementById("editParentModal")?.classList.add("hidden");
+            loadParents();
+        } catch (error) {
+            if (errorEl) {
+                errorEl.textContent = error.message || "Failed to update parent profile";
+                errorEl.classList.remove("hidden");
+            } else {
+                showToast("error", "Update Failed", error.message);
+            }
+        } finally {
+            if (submitBtn) {
+                submitBtn.disabled = false;
+                submitBtn.textContent = "Save Changes";
+            }
+        }
+    }
+
     function openLinkChildModal(parentId, parentName) {
         selectedLinkParentId = parentId;
         selectedLinkStudentId = null;
@@ -1739,7 +2620,7 @@
             }
 
             container.innerHTML = students.slice(0, 20).map(s => `
-                <div class="p-2.5 flex items-center justify-between hover:bg-slate-50 cursor-pointer transition" onclick="window.KambusAdmin.selectLinkStudent(${s.student_id}, ${jsArg(s.name)}, ${jsArg(s.roll_number)})">
+                <div class="p-2.5 flex items-center justify-between hover:bg-slate-50 cursor-pointer transition" onclick="window.KambusAdmin.selectLinkStudent(${idArg(s.student_id)}, ${jsArg(s.name)}, ${jsArg(s.roll_number)})">
                     <div>
                         <span class="font-bold text-navy text-xs">${escapeHtml(s.name)}</span>
                         <span class="ml-2 font-mono font-bold text-brand uppercase text-[11px]">${escapeHtml(s.roll_number)}</span>
@@ -1837,7 +2718,9 @@
     }
 
     async function unlinkChild(parentId, studentId, childName, parentName) {
-        const confirmed = window.confirm(`Are you sure you want to unlink "${childName}" from parent "${parentName}"?`);
+        // window.confirm is replaced by kambus-ui.js with a dialog that returns a Promise:
+        // it must be awaited, or the (truthy) Promise skips the question.
+        const confirmed = await window.confirm(`Are you sure you want to unlink "${childName}" from parent "${parentName}"?`);
         if (!confirmed) return;
 
         try {
@@ -1863,43 +2746,41 @@
 
         if (isPlatformSuperAdmin() && !getSelectedCampusId()) {
             cachedStops = [];
-            container.innerHTML = `<div class="p-8 text-center text-xs text-amber-800 bg-amber-50/60 border border-amber-200/80 rounded font-semibold">No campus selected. Please select a campus from the top navigation to view its stops.</div>`;
+            container.innerHTML = `<div class="p-8 text-center text-xs text-amber-800 bg-amber-50/60 border border-amber-200/80 rounded-xl font-semibold">No campus selected. Please select a campus from the top navigation to view its stops.</div>`;
             return;
         }
 
-        container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">Loading stops...</div>`;
 
         try {
             const filterRouteSelect = document.getElementById("stopFilterRoute");
             const filterRouteId = filterRouteSelect && filterRouteSelect.value ? filterRouteSelect.value : "";
             const endpoint = filterRouteId ? `/admin/stops?route_id=${filterRouteId}` : "/admin/stops";
 
-            const data = await apiRequest(endpoint);
+            const data = await loadList(container, endpoint, `<div class="p-8 text-center text-xs text-slate-400">Loading stops...</div>`, loadStops);
             const stops = data.stops || [];
             cachedStops = stops;
 
             if (stops.length === 0) {
-                container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400 bg-white border border-slate-200/90 rounded">No stops found. Click "Add Stop" to create one.</div>`;
+                container.innerHTML = `<div class="kx-empty-card text-xs text-slate-400">No stops found. Click "Add Stop" to create one.</div>`;
                 return;
             }
 
             container.innerHTML = stops.map(s => `
-                <div class="bg-white border border-slate-200/90 rounded p-4 shadow-xs flex items-center justify-between gap-3 text-xs">
+                <div class="kx-card p-4 flex items-center justify-between gap-3 text-xs">
                     <div class="flex items-center gap-3">
                         <span class="w-8 h-8 rounded bg-brand/10 text-brand font-black flex items-center justify-center text-xs shrink-0">
-                            #${s.stop_order}
+                            ${s.stop_order}
                         </span>
                         <div>
                             <h4 class="font-black text-slate-900 text-sm">${escapeHtml(s.name)}</h4>
-                            <p class="text-slate-500 font-semibold">Route: <strong>${escapeHtml(s.route_name || 'Unassigned')}</strong> &bull; Students: <strong>${s.student_count}</strong> students assigned</p>
-                            <p class="text-[10px] font-mono text-slate-400 mt-0.5">Lat: ${Number(s.latitude).toFixed(5)}, Lng: ${Number(s.longitude).toFixed(5)}</p>
+                            <p class="text-slate-500 mt-0.5">${escapeHtml(s.route_name || 'No route')} &bull; ${s.student_count}&nbsp;${Number(s.student_count) === 1 ? 'student' : 'students'}</p>
                         </div>
                     </div>
                     <div class="flex items-center gap-1">
-                        <button type="button" onclick="window.KambusAdmin.openEditStopModal(${s.stop_id})" class="text-slate-400 hover:text-brand p-2 transition" title="Edit Stop">
+                        <button type="button" onclick="window.KambusAdmin.openEditStopModal(${idArg(s.stop_id)})" class="text-slate-400 hover:text-brand p-2 transition" title="Edit Stop">
                             <svg class="w-4 h-4 shrink-0" aria-hidden="true"><use href="icons.svg#icon-pen"/></svg>
                         </button>
-                        <button type="button" onclick="window.KambusAdmin.deleteStop(${s.stop_id}, ${jsArg(s.name)})" class="text-slate-300 hover:text-danger p-2 transition" title="Delete Stop">
+                        <button type="button" onclick="window.KambusAdmin.deleteStop(${idArg(s.stop_id)}, ${jsArg(s.name)})" class="text-slate-500 hover:text-danger p-2 transition" title="Delete Stop">
                             <svg class="w-4 h-4 shrink-0" aria-hidden="true"><use href="icons.svg#icon-trash"/></svg>
                         </button>
                     </div>
@@ -2010,13 +2891,14 @@
         const container = document.getElementById("editStopPickerMapContainer");
         if (!container) return;
 
-        const lat = Number.isFinite(defaultLat) ? defaultLat : COLLEGE_COORDS[0];
-        const lng = Number.isFinite(defaultLng) ? defaultLng : COLLEGE_COORDS[1];
+        const lat = Number.isFinite(defaultLat) ? defaultLat : (collegeCoords() || DEFAULT_MAP_CENTER)[0];
+        const lng = Number.isFinite(defaultLng) ? defaultLng : (collegeCoords() || DEFAULT_MAP_CENTER)[1];
 
         if (!editStopPickerMap) {
             editStopPickerMap = L.map("editStopPickerMapContainer").setView([lat, lng], 14);
             L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-                attribution: "&copy; OpenStreetMap contributors"
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+                maxZoom: 19
             }).addTo(editStopPickerMap);
 
             editStopPickerMap.on("click", (e) => {
@@ -2053,9 +2935,9 @@
 
         if (editStopPickerMarker) {
             editStopPickerMarker.setLatLng([lat, lng]);
-            editStopPickerMarker.setIcon(createStopPickerIcon("#16a34a"));
+            editStopPickerMarker.setIcon(createStopPickerIcon("#256B4C"));
         } else if (editStopPickerMap) {
-            editStopPickerMarker = L.marker([lat, lng], { draggable: true, icon: createStopPickerIcon("#16a34a") }).addTo(editStopPickerMap);
+            editStopPickerMarker = L.marker([lat, lng], { draggable: true, icon: createStopPickerIcon("#256B4C") }).addTo(editStopPickerMap);
             editStopPickerMarker.on("dragend", (e) => {
                 const pos = e.target.getLatLng();
                 setEditStopPickerCoords(pos.lat, pos.lng);
@@ -2063,18 +2945,598 @@
         }
     }
 
+    // =========================================================================
+    // SECTION 20: FLEET AI VOICE ASSISTANT (PHONE SPEECH + TTS + PROPOSE/CONFIRM)
+    // =========================================================================
+
+    let aiSpeechRecognition = null;
+    let isAiListening = false;
+    let isAiSpeechMuted = localStorage.getItem("kambus_ai_speech_muted") === "true";
+    let aiLang = ["en", "te", "hi"].includes(localStorage.getItem("kambus_ai_lang")) ? localStorage.getItem("kambus_ai_lang") : "en";
+    let aiVoiceTurn = false; // the current request came from the microphone
+
+    const AI_LANG_TAGS = { en: "en-IN", te: "te-IN", hi: "hi-IN" };
+    const AI_UI_TEXT = {
+        listening: { en: "Listening... Speak your request", te: "వింటున్నాను... మీ అభ్యర్థన చెప్పండి", hi: "सुन रहा हूँ... अपना अनुरोध बोलिए" },
+        placeholder: { en: "Ask a question or give an order...", te: "ప్రశ్న అడగండి లేదా ఆదేశం ఇవ్వండి...", hi: "सवाल पूछिए या आदेश दीजिए..." },
+        sayYes: { en: "Say \u201cyes\u201d or tap Confirm. Expires in 5 minutes.", te: "\u201cఅవును\u201d అనండి లేదా Confirm నొక్కండి. 5 నిమిషాల్లో గడువు ముగుస్తుంది.", hi: "\u201cहाँ\u201d कहिए या Confirm दबाइए। 5 मिनट में समाप्त।" },
+        noMic: { en: "Voice input is not available here. Please type your request.", te: "ఇక్కడ వాయిస్ అందుబాటులో లేదు. దయచేసి టైప్ చేయండి.", hi: "यहाँ आवाज़ उपलब्ध नहीं है। कृपया टाइप कीजिए।" },
+    };
+    const aiText = (key) => (AI_UI_TEXT[key][aiLang] || AI_UI_TEXT[key].en);
+
+    // The phone's own recognizer through the native bridge (the WebView has no
+    // Web Speech API); in a desktop browser, the Web Speech API if present.
+    function nativeSpeech() {
+        const s = window.AndroidSpeech;
+        try {
+            return s && typeof s.start === "function" && s.isAvailable() ? s : null;
+        } catch (_) {
+            return null;
+        }
+    }
+
+    window.KambusSpeech = {
+        _event(ev) {
+            if (!ev || !ev.type) return;
+            const input = document.getElementById("aiTextInput");
+            const statusText = document.getElementById("aiVoiceStatusText");
+            if (ev.type === "start") {
+                isAiListening = true;
+                updateAiListeningUI(true);
+            } else if (ev.type === "partial") {
+                if (input) input.value = ev.text || "";
+                if (statusText && ev.text) statusText.textContent = "\u201c" + ev.text + "\u201d";
+            } else if (ev.type === "result") {
+                isAiListening = false;
+                updateAiListeningUI(false);
+                const text = (ev.text || "").trim();
+                if (text) {
+                    if (input) input.value = "";
+                    handleAiQuerySubmission(text, true);
+                }
+            } else if (ev.type === "error") {
+                isAiListening = false;
+                updateAiListeningUI(false);
+                if (ev.message) renderAiSystemMessage(ev.message);
+            } else if (ev.type === "end") {
+                isAiListening = false;
+                updateAiListeningUI(false);
+            }
+        },
+    };
+
+    function initAiSpeechRecognition() {
+        const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
+        if (!SpeechRecognition) return null;
+
+        const recognizer = new SpeechRecognition();
+        recognizer.continuous = false;
+        recognizer.interimResults = true;
+
+        recognizer.onstart = () => window.KambusSpeech._event({ type: "start" });
+        recognizer.onresult = (event) => {
+            let interim = "";
+            let final = "";
+            for (let i = event.resultIndex; i < event.results.length; ++i) {
+                const item = event.results[i];
+                if (item.isFinal) final += item[0].transcript;
+                else interim += item[0].transcript;
+            }
+            if (final.trim()) window.KambusSpeech._event({ type: "result", text: final.trim() });
+            else if (interim.trim()) window.KambusSpeech._event({ type: "partial", text: interim.trim() });
+        };
+        recognizer.onerror = (event) => {
+            const quiet = event.error === "no-speech" || event.error === "aborted";
+            window.KambusSpeech._event({ type: "error", message: quiet ? "" : "Microphone error: " + (event.error || "unable to capture audio.") });
+        };
+        recognizer.onend = () => window.KambusSpeech._event({ type: "end" });
+        return recognizer;
+    }
+
+    function updateAiListeningUI(listening) {
+        const statusBar = document.getElementById("aiVoiceStatusBar");
+        const statusText = document.getElementById("aiVoiceStatusText");
+        const micBtn = document.getElementById("aiMicBtn");
+
+        if (listening) {
+            if (statusBar) statusBar.classList.remove("hidden");
+            if (statusText) statusText.textContent = aiText("listening");
+            if (micBtn) {
+                micBtn.classList.remove("text-teal-300", "bg-navy");
+                micBtn.classList.add("bg-red-600", "text-white", "animate-pulse");
+                micBtn.setAttribute("aria-pressed", "true");
+            }
+        } else {
+            if (statusBar) statusBar.classList.add("hidden");
+            if (micBtn) {
+                micBtn.classList.remove("bg-red-600", "text-white", "animate-pulse");
+                micBtn.classList.add("bg-navy", "text-teal-300");
+                micBtn.setAttribute("aria-pressed", "false");
+            }
+        }
+    }
+
+    function toggleListeningAi() {
+        if (isAiListening) {
+            stopListeningAi();
+            return;
+        }
+        cancelAiSpeech();
+        const native = nativeSpeech();
+        if (native) {
+            native.start(aiLang);
+            return;
+        }
+        if (!aiSpeechRecognition) aiSpeechRecognition = initAiSpeechRecognition();
+        if (!aiSpeechRecognition) {
+            renderAiSystemMessage(aiText("noMic"));
+            return;
+        }
+        aiSpeechRecognition.lang = AI_LANG_TAGS[aiLang];
+        try {
+            aiSpeechRecognition.start();
+        } catch (err) {
+            console.warn("[Admin AI] Could not start speech recognition:", err);
+        }
+    }
+
+    function stopListeningAi() {
+        const native = nativeSpeech();
+        if (native && isAiListening) {
+            try { native.cancel(); } catch (_) {}
+        }
+        if (aiSpeechRecognition && isAiListening) {
+            try { aiSpeechRecognition.stop(); } catch (_) {}
+        }
+        isAiListening = false;
+        updateAiListeningUI(false);
+    }
+
+    function setAiLanguage(lang) {
+        if (!AI_LANG_TAGS[lang]) return;
+        aiLang = lang;
+        localStorage.setItem("kambus_ai_lang", lang);
+        updateAiLanguageUI();
+    }
+
+    function updateAiLanguageUI() {
+        document.querySelectorAll("[data-ai-lang]").forEach((btn) => {
+            const on = btn.getAttribute("data-ai-lang") === aiLang;
+            btn.setAttribute("aria-pressed", on ? "true" : "false");
+            btn.classList.toggle("bg-white", on);
+            btn.classList.toggle("text-navy", on);
+            btn.classList.toggle("text-slate-300", !on);
+        });
+        const input = document.getElementById("aiTextInput");
+        if (input) input.placeholder = aiText("placeholder");
+    }
+
+    function toggleAiSpeechMute() {
+        isAiSpeechMuted = !isAiSpeechMuted;
+        localStorage.setItem("kambus_ai_speech_muted", String(isAiSpeechMuted));
+        updateAiMuteIcon();
+        if (isAiSpeechMuted) {
+            cancelAiSpeech();
+        }
+    }
+
+    function updateAiMuteIcon() {
+        const btn = document.getElementById("aiMuteToggleBtn");
+        const icon = document.getElementById("aiMuteIcon");
+        if (!btn || !icon) return;
+
+        if (isAiSpeechMuted) {
+            btn.title = "Voice Readout: Muted";
+            btn.classList.add("text-rose-400");
+            btn.classList.remove("text-slate-300");
+            icon.innerHTML = '<path stroke-linecap="round" stroke-linejoin="round" d="M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z"/><path stroke-linecap="round" stroke-linejoin="round" d="M17 14l2-2m0 0l2-2m-2 2l-2-2m2 2l2 2"/>';
+        } else {
+            btn.title = "Voice Readout: Enabled";
+            btn.classList.remove("text-rose-400");
+            btn.classList.add("text-slate-300");
+            icon.innerHTML = '<path stroke-linecap="round" stroke-linejoin="round" d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z"/>';
+        }
+    }
+
+    function speakableText(text) {
+        return String(text || "")
+            .replace(/confirmation token [A-Za-z0-9_-]+/gi, "")
+            .replace(/[#*_`]/g, "")
+            .replace(/\s+/g, " ")
+            .trim();
+    }
+
+    function speakAiAnswer(text, lang = aiLang) {
+        if (isAiSpeechMuted) return;
+        const speakable = speakableText(text);
+        if (!speakable) return;
+        cancelAiSpeech();
+
+        // Phone voice first (it has Telugu and Hindi on most Android phones).
+        const tts = window.AndroidTTS;
+        if (tts && typeof tts.speakIn === "function") {
+            try {
+                if (tts.speakIn(speakable, lang)) return;
+            } catch (_) {}
+        }
+        if (!("speechSynthesis" in window)) return;
+        const utterance = new SpeechSynthesisUtterance(speakable);
+        utterance.lang = AI_LANG_TAGS[lang] || "en-IN";
+        window.speechSynthesis.speak(utterance);
+    }
+
+    function cancelAiSpeech() {
+        try {
+            if (window.AndroidTTS && typeof window.AndroidTTS.stop === "function") window.AndroidTTS.stop();
+        } catch (_) {}
+        if ("speechSynthesis" in window && window.speechSynthesis.speaking) {
+            window.speechSynthesis.cancel();
+        }
+    }
+
+    function openAiAssistantDrawer() {
+        const drawer = document.getElementById("aiAssistantDrawer");
+        const backdrop = document.getElementById("aiAssistantBackdrop");
+        if (!drawer) return;
+
+        drawer.classList.remove("hidden");
+        if (backdrop) backdrop.classList.remove("hidden");
+
+        requestAnimationFrame(() => {
+            drawer.classList.remove("translate-x-full");
+        });
+
+        updateAiMuteIcon();
+        updateAiLanguageUI();
+        const input = document.getElementById("aiTextInput");
+        if (input && window.innerWidth >= 640) {
+            input.focus();
+        }
+    }
+
+    function closeAiAssistantDrawer() {
+        const drawer = document.getElementById("aiAssistantDrawer");
+        const backdrop = document.getElementById("aiAssistantBackdrop");
+        if (!drawer) return;
+
+        stopListeningAi();
+        cancelAiSpeech();
+
+        drawer.classList.add("translate-x-full");
+        if (backdrop) backdrop.classList.add("hidden");
+
+        setTimeout(() => {
+            drawer.classList.add("hidden");
+        }, 300);
+    }
+
+    function toggleAiAssistantDrawer() {
+        const drawer = document.getElementById("aiAssistantDrawer");
+        if (!drawer) return;
+        if (drawer.classList.contains("hidden") || drawer.classList.contains("translate-x-full")) {
+            openAiAssistantDrawer();
+        } else {
+            closeAiAssistantDrawer();
+        }
+    }
+
+    function askAiPreset(questionText) {
+        const input = document.getElementById("aiTextInput");
+        if (input) input.value = questionText;
+        handleAiQuerySubmission(questionText, false);
+    }
+
+    function handleAiTextSubmit(event) {
+        if (event) event.preventDefault();
+        const input = document.getElementById("aiTextInput");
+        if (!input) return;
+        const text = input.value.trim();
+        if (!text) return;
+        input.value = "";
+        handleAiQuerySubmission(text, false);
+    }
+
+    // skill: what the admin says was meant; the assistant answers that.
+    async function handleAiQuerySubmission(questionText, isVoiceInitiated = false, skill = null) {
+        if (!questionText || !questionText.trim()) return;
+        const cleanQuestion = questionText.trim();
+        aiVoiceTurn = isVoiceInitiated;
+
+        stopListeningAi();
+        if (!skill) renderAiUserMessage(cleanQuestion);
+        const loadingBubbleId = renderAiLoadingIndicator();
+
+        try {
+            const response = await fetch(applyCampusScope(API_BASE + "/admin/ai/query"), {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer " + getToken()
+                },
+                body: JSON.stringify({ question: cleanQuestion, lang: aiLang, ...(skill ? { skill } : {}) })
+            });
+
+            removeAiElement(loadingBubbleId);
+
+            if (!response.ok) {
+                const errData = await response.json().catch(() => ({}));
+                renderAiSystemMessage("Error: " + (errData.detail || "Unable to process the request."));
+                return;
+            }
+
+            const data = await response.json();
+            // A spoken "yes"/"no" settles the proposal card that is on screen.
+            // The card then shows the outcome itself, so no second reply bubble.
+            const settled = (data.intent === "confirm" || data.intent === "cancel") && settleOpenProposalCards(data);
+            window.KambusAiChoices?.closeReplaced(document.querySelectorAll("[data-ai-pending]"), data);
+            if (!settled) renderAiResponseCard(data, cleanQuestion);
+            if (data.intent === "confirm" && /^Done/.test(data.answer || "")) {
+                refreshRelevantDatasetsAfterAiAction();
+            }
+            if (isVoiceInitiated && !isAiSpeechMuted) {
+                speakAiAnswer(data.speech || data.reply || data.answer, data.lang || aiLang);
+            }
+        } catch (err) {
+            removeAiElement(loadingBubbleId);
+            console.error("[Admin AI] Query failed:", err);
+            renderAiSystemMessage("Network connection error. Please try again.");
+        }
+    }
+
+    function settleOpenProposalCards(data) {
+        const open = document.querySelectorAll("[data-ai-pending]");
+        if (!open.length) return false;
+        const ok = data.intent === "confirm" && /^Done/.test(data.answer || "");
+        // Voice confirms the latest proposal; older open cards stay as they are.
+        const card = open[open.length - 1];
+        card.removeAttribute("data-ai-pending");
+        if (ok) {
+            card.className = "mt-2 p-2.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-950 text-xs flex items-center gap-2";
+            card.innerHTML = `<span class="font-bold text-emerald-900">${escapeHtml(data.reply || "Done.")}</span>`;
+        } else if (data.intent === "cancel") {
+            card.className = "mt-2 p-2 rounded-lg bg-slate-100 text-slate-500 text-[11px] italic";
+            card.textContent = data.reply || "Cancelled.";
+        } else {
+            // e.g. the run failed: keep the card and show the reason as a reply.
+            card.setAttribute("data-ai-pending", "");
+            return false;
+        }
+        return true;
+    }
+
+    function renderAiUserMessage(text) {
+        const feed = document.getElementById("aiTranscriptFeed");
+        if (!feed) return;
+
+        const msgDiv = document.createElement("div");
+        msgDiv.className = "flex justify-end";
+        msgDiv.innerHTML = `
+            <div class="max-w-[85%] bg-navy-900 text-white p-3 rounded-2xl rounded-br-xs border border-white/10 shadow-xs">
+                <p class="text-[12px] leading-relaxed break-words">${escapeHtml(text)}</p>
+            </div>
+        `;
+        feed.appendChild(msgDiv);
+        scrollAiFeedToBottom();
+    }
+
+    function renderAiLoadingIndicator() {
+        const feed = document.getElementById("aiTranscriptFeed");
+        if (!feed) return null;
+
+        const id = "ai-loading-" + Date.now();
+        const loadingDiv = document.createElement("div");
+        loadingDiv.id = id;
+        loadingDiv.className = "flex justify-start";
+        loadingDiv.innerHTML = `
+            <div class="bg-surface border border-line p-3 rounded-2xl rounded-bl-xs text-ink-muted text-xs flex items-center gap-2 shadow-2xs">
+                <span class="w-2 h-2 rounded-full bg-teal-500 animate-ping"></span>
+                <span class="font-medium text-slate-500">Checking campus operations...</span>
+            </div>
+        `;
+        feed.appendChild(loadingDiv);
+        scrollAiFeedToBottom();
+        return id;
+    }
+
+    function renderAiSystemMessage(text) {
+        const feed = document.getElementById("aiTranscriptFeed");
+        if (!feed) return;
+
+        const div = document.createElement("div");
+        div.className = "p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-800 text-[11px] leading-normal";
+        div.innerHTML = `<span class="font-bold">Notice:</span> ${escapeHtml(text)}`;
+        feed.appendChild(div);
+        scrollAiFeedToBottom();
+    }
+
+    function renderAiResponseCard(data, question = "") {
+        const feed = document.getElementById("aiTranscriptFeed");
+        if (!feed) return;
+        if (typeof data === "string") data = { answer: data, reply: data };
+
+        const pending = data.pending_action || null;
+        const token = pending ? pending.token : null;
+        // The choices stand below as buttons.
+        const displayBody = (data.choices || []).length ? String(data.reply).split("\n")[0] : data.reply || data.answer || "";
+        const card = document.createElement("div");
+        card.className = "flex justify-start";
+
+        let confirmActionCardHtml = "";
+        if (token) {
+            confirmActionCardHtml = `
+                <div data-ai-pending="${escapeHtml(token)}" class="mt-2.5 p-3 rounded-xl bg-amber-50/80 border border-amber-300 text-amber-950 space-y-2">
+                    <div class="flex items-center gap-1.5 font-bold text-[11px] text-amber-900 uppercase tracking-wider">
+                        <svg class="w-3.5 h-3.5 text-amber-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z"/></svg>
+                        Confirmation Required
+                    </div>
+                    <p class="text-[10px] text-amber-800 leading-tight">
+                        ${escapeHtml(aiText("sayYes"))}
+                    </p>
+                    <div class="pt-1 flex items-center gap-2">
+                        <button type="button" onclick="window.KambusAdmin.confirmAiAction(${jsArg(token)}, this)" class="flex-1 py-2 px-3 bg-teal-600 hover:bg-teal-700 text-white rounded-lg font-bold text-[11px] shadow-xs transition flex items-center justify-center gap-1.5 cursor-pointer">
+                            <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
+                            Confirm Action
+                        </button>
+                        <button type="button" onclick="window.KambusAdmin.cancelAiAction(${jsArg(token)}, this)" class="py-2 px-3 bg-white hover:bg-slate-100 text-slate-700 border border-slate-300 rounded-lg font-semibold text-[11px] transition cursor-pointer">
+                            Cancel
+                        </button>
+                    </div>
+                </div>
+            `;
+        }
+
+        card.innerHTML = `
+            <div class="max-w-[92%] bg-surface border border-line p-3.5 rounded-2xl rounded-bl-xs text-ink shadow-2xs space-y-1.5">
+                <div class="flex items-center justify-between gap-2 border-b border-line pb-1.5 text-[10px] text-ink-muted">
+                    <span class="font-bold uppercase tracking-wider text-teal-600 flex items-center gap-1">
+                        <svg class="w-3 h-3 text-teal-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M13 10V3L4 14h7v7l9-11h-7z"/></svg>
+                        KAMBUS Fleet Intelligence
+                    </span>
+                    <button type="button" onclick="window.KambusAdmin.repeatAiSpeech(this)" data-speech="${escapeHtml(data.speech || displayBody)}" data-lang="${escapeHtml(data.lang || aiLang)}" class="hover:text-teal-600 transition" title="Listen again">
+                        <svg class="w-3.5 h-3.5" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M15.536 8.464a5 5 0 010 7.072m2.828-9.9a9 9 0 010 12.728M5.586 15H4a1 1 0 01-1-1v-4a1 1 0 011-1h1.586l4.707-4.707C10.923 3.663 12 4.109 12 5v14c0 .891-1.077 1.337-1.707.707L5.586 15z"/></svg>
+                    </button>
+                </div>
+                <div class="text-[12px] leading-relaxed text-ink space-y-1${token ? " font-semibold" : ""}">
+                    ${formatAiResponseMarkdown(displayBody)}
+                </div>
+                ${confirmActionCardHtml}
+                ${question && window.KambusAiChoices ? window.KambusAiChoices.html(data) : ""}
+            </div>
+        `;
+        if (question) window.KambusAiChoices?.wire(card, question);
+
+        feed.appendChild(card);
+        scrollAiFeedToBottom();
+    }
+
+    function formatAiResponseMarkdown(raw) {
+        if (!raw) return "";
+        let formatted = escapeHtml(raw);
+
+        // Bold formatting
+        formatted = formatted.replace(/\*\*(.*?)\*\*/g, '<strong class="font-semibold text-navy-900">$1</strong>');
+        // Bullet points
+        formatted = formatted.replace(/^\s*[-*]\s+(.+)$/gm, '<li class="ml-4 list-disc">$1</li>');
+        // Line breaks
+        formatted = formatted.replace(/\n/g, "<br>");
+
+        return formatted;
+    }
+
+    function repeatAiSpeech(btn) {
+        if (!btn) return;
+        const speechText = btn.getAttribute("data-speech");
+        if (speechText) {
+            speakAiAnswer(speechText, btn.getAttribute("data-lang") || aiLang);
+        }
+    }
+
+    function aiProposalCard(buttonElem) {
+        return (buttonElem && (buttonElem.closest("[data-ai-pending]") || buttonElem.parentElement)) || null;
+    }
+
+    async function postAiDecision(path, token) {
+        const response = await fetch(applyCampusScope(API_BASE + path), {
+            method: "POST",
+            headers: {
+                "Content-Type": "application/json",
+                "Authorization": "Bearer " + getToken()
+            },
+            body: JSON.stringify({ token: token, lang: aiLang })
+        });
+        const data = await response.json().catch(() => ({}));
+        return { ok: response.ok, data };
+    }
+
+    async function confirmAiAction(token, buttonElem) {
+        if (!token) return;
+
+        if (buttonElem) {
+            buttonElem.disabled = true;
+            buttonElem.innerHTML = `<span class="w-3 h-3 rounded-full border-2 border-white border-t-transparent animate-spin mr-1"></span> Executing...`;
+        }
+
+        try {
+            // Runs exactly the stored proposal; no language model is involved.
+            const { ok, data } = await postAiDecision("/admin/ai/confirm-action", token);
+            if (!ok) {
+                renderAiSystemMessage("Execution failed: " + (data.detail || "Unable to confirm action."));
+                if (buttonElem) buttonElem.disabled = false;
+                return;
+            }
+            clearResponseCache();
+            schedulePreload();
+            const resultMsg = data.message || "Action confirmed successfully.";
+            const container = aiProposalCard(buttonElem);
+            if (container) {
+                container.removeAttribute("data-ai-pending");
+                container.className = "mt-2 p-2.5 rounded-xl bg-emerald-50 border border-emerald-300 text-emerald-950 text-xs flex items-center gap-2";
+                container.innerHTML = `
+                    <svg class="w-4 h-4 text-emerald-600 shrink-0" fill="none" stroke="currentColor" stroke-width="2.5" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M5 13l4 4L19 7"/></svg>
+                    <span class="font-bold text-emerald-900">${escapeHtml(resultMsg)}</span>
+                `;
+            }
+            if (aiVoiceTurn) speakAiAnswer(data.speech || resultMsg, data.lang || aiLang);
+            refreshRelevantDatasetsAfterAiAction();
+        } catch (err) {
+            console.error("[Admin AI] Action confirmation failed:", err);
+            renderAiSystemMessage("Network error during action execution.");
+            if (buttonElem) buttonElem.disabled = false;
+        }
+    }
+
+    async function cancelAiAction(token, buttonElem) {
+        const container = aiProposalCard(buttonElem);
+        if (container) {
+            container.removeAttribute("data-ai-pending");
+            container.className = "mt-2 p-2 rounded-lg bg-slate-100 text-slate-500 text-[11px] italic";
+            container.textContent = "Action proposal dismissed by operator.";
+        }
+        if (!token) return;
+        try {
+            // Tell the server too, so a later "yes" cannot run it.
+            await postAiDecision("/admin/ai/cancel-action", token);
+        } catch (err) {
+            console.warn("[Admin AI] Could not cancel on the server:", err);
+        }
+    }
+
+    function refreshRelevantDatasetsAfterAiAction() {
+        if (typeof loadDashboard === "function") loadDashboard();
+        if (typeof loadBuses === "function") loadBuses();
+        if (typeof loadStudents === "function") loadStudents();
+        if (typeof loadDrivers === "function") loadDrivers();
+        if (typeof loadRoutes === "function") loadRoutes();
+    }
+
+    function removeAiElement(elementId) {
+        if (!elementId) return;
+        const el = document.getElementById(elementId);
+        if (el) el.remove();
+    }
+
+    function scrollAiFeedToBottom() {
+        const feed = document.getElementById("aiTranscriptFeed");
+        if (feed) {
+            feed.scrollTop = feed.scrollHeight;
+        }
+    }
+
     function getAnnouncementStyle(templateType) {
         const type = String(templateType || "").toUpperCase();
+        if (type === "CUSTOM") {
+            return { className: "announcement-card--general", icon: "bullhorn", label: "Custom" };
+        }
         if (["TEMPLATE_C", "TEMPLATE_H"].includes(type)) {
-            return { className: "announcement-card--urgent", icon: "⚠️", label: "Heads up" };
+            return { className: "announcement-card--urgent", icon: "alert", label: "Heads up" };
         }
         if (["TEMPLATE_A", "TEMPLATE_B", "TEMPLATE_D", "TEMPLATE_F"].includes(type)) {
-            return { className: "announcement-card--bus", icon: "🚌", label: "Bus update" };
+            return { className: "announcement-card--bus", icon: "bus", label: "Bus update" };
         }
         if (type === "TEMPLATE_G") {
-            return { className: "announcement-card--stop", icon: "📍", label: "Stop update" };
+            return { className: "announcement-card--stop", icon: "map-pin", label: "Stop update" };
         }
-        return { className: "announcement-card--general", icon: "✨", label: "Update" };
+        return { className: "announcement-card--general", icon: "bell", label: "Update" };
     }
 
     function formatAnnouncementTime(value) {
@@ -2095,11 +3557,14 @@
         const confirmed = await confirm("Are you sure you want to log out?");
         if (!confirmed) return;
 
-        localStorage.removeItem("kambus_token");
+        window.KambusAuth.clearToken();
         localStorage.removeItem("kambus_role");
         localStorage.removeItem("kambus_user_id");
         localStorage.removeItem("kambus_active_campus_id");
         localStorage.removeItem("kambus_ops_dashboard");
+        if (window.AndroidSession && typeof window.AndroidSession.clearSession === "function") {
+            try { window.AndroidSession.clearSession(); } catch (_) {}
+        }
         window.location.href = "index.html";
     }
 
@@ -2114,9 +3579,9 @@
 
         if (editStopPickerDropMarker) {
             editStopPickerDropMarker.setLatLng([lat, lng]);
-            editStopPickerDropMarker.setIcon(createStopPickerIcon("#dc2626"));
+            editStopPickerDropMarker.setIcon(createStopPickerIcon("#B02A34"));
         } else if (editStopPickerMap) {
-            editStopPickerDropMarker = L.marker([lat, lng], { draggable: true, icon: createStopPickerIcon("#dc2626") }).addTo(editStopPickerMap);
+            editStopPickerDropMarker = L.marker([lat, lng], { draggable: true, icon: createStopPickerIcon("#B02A34") }).addTo(editStopPickerMap);
             editStopPickerDropMarker.on("dragend", (e) => {
                 const pos = e.target.getLatLng();
                 setEditStopPickerDropCoords(pos.lat, pos.lng);
@@ -2174,13 +3639,14 @@
         const container = document.getElementById("stopPickerMapContainer");
         if (!container) return;
 
-        const lat = defaultLat || COLLEGE_COORDS[0];
-        const lng = defaultLng || COLLEGE_COORDS[1];
+        const lat = defaultLat || (collegeCoords() || DEFAULT_MAP_CENTER)[0];
+        const lng = defaultLng || (collegeCoords() || DEFAULT_MAP_CENTER)[1];
 
         if (!stopPickerMap) {
             stopPickerMap = L.map("stopPickerMapContainer").setView([lat, lng], 13);
             L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-                attribution: "&copy; OpenStreetMap contributors"
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+                maxZoom: 19
             }).addTo(stopPickerMap);
 
             stopPickerMap.on("click", (e) => {
@@ -2213,9 +3679,9 @@
 
         if (stopPickerMarker) {
             stopPickerMarker.setLatLng([lat, lng]);
-            stopPickerMarker.setIcon(createStopPickerIcon("#16a34a"));
+            stopPickerMarker.setIcon(createStopPickerIcon("#256B4C"));
         } else if (stopPickerMap) {
-            stopPickerMarker = L.marker([lat, lng], { draggable: true, icon: createStopPickerIcon("#16a34a") }).addTo(stopPickerMap);
+            stopPickerMarker = L.marker([lat, lng], { draggable: true, icon: createStopPickerIcon("#256B4C") }).addTo(stopPickerMap);
             stopPickerMarker.on("dragend", (e) => {
                 const pos = e.target.getLatLng();
                 setStopPickerCoords(pos.lat, pos.lng);
@@ -2234,9 +3700,9 @@
 
         if (stopPickerDropMarker) {
             stopPickerDropMarker.setLatLng([lat, lng]);
-            stopPickerDropMarker.setIcon(createStopPickerIcon("#dc2626"));
+            stopPickerDropMarker.setIcon(createStopPickerIcon("#B02A34"));
         } else if (stopPickerMap) {
-            stopPickerDropMarker = L.marker([lat, lng], { draggable: true, icon: createStopPickerIcon("#dc2626") }).addTo(stopPickerMap);
+            stopPickerDropMarker = L.marker([lat, lng], { draggable: true, icon: createStopPickerIcon("#B02A34") }).addTo(stopPickerMap);
             stopPickerDropMarker.on("dragend", (e) => {
                 const pos = e.target.getLatLng();
                 setStopPickerDropCoords(pos.lat, pos.lng);
@@ -2312,59 +3778,60 @@
 
         if (isPlatformSuperAdmin() && !getSelectedCampusId()) {
             cachedRoutes = [];
-            container.innerHTML = `<div class="p-8 text-center text-xs text-amber-800 bg-amber-50/60 border border-amber-200/80 rounded font-semibold">No campus selected. Please select a campus from the top navigation to view its routes.</div>`;
+            container.innerHTML = `<div class="p-8 text-center text-xs text-amber-800 bg-amber-50/60 border border-amber-200/80 rounded-xl font-semibold">No campus selected. Please select a campus from the top navigation to view its routes.</div>`;
             return;
         }
 
-        container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">Loading routes...</div>`;
 
         try {
-            const data = await apiRequest("/admin/routes");
+            const data = await loadList(container, "/admin/routes", `<div class="p-8 text-center text-xs text-slate-400">Loading routes...</div>`, loadRoutes);
             cachedRoutes = data.routes || [];
 
             if (cachedRoutes.length === 0) {
-                container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400 bg-white border border-slate-200/90 rounded">No routes configured. Click "Create Route" to start.</div>`;
+                container.innerHTML = `<div class="kx-empty-card text-xs text-slate-400">No routes configured. Click "Create Route" to start.</div>`;
                 return;
             }
 
+            // Open lists stay open when the page is redrawn
+            const openRoutes = new Set(Array.from(container.querySelectorAll("details[open]"), d => d.dataset.routeId));
             container.innerHTML = cachedRoutes.map(r => `
-                <div class="bg-white border border-slate-200/90 rounded p-5 shadow-xs">
-                    <div class="flex items-start justify-between gap-3">
-                        <div>
-                            <div class="flex items-center gap-2">
+                <div class="kx-card p-5">
+                    <div class="flex flex-wrap items-start justify-between gap-3">
+                        <div class="min-w-0 flex-1" style="min-width: 12rem;">
+                            <div class="flex flex-wrap items-center gap-2">
                                 <h3 class="text-base font-black text-slate-900">${escapeHtml(r.name)}</h3>
-                                <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-brand/10 text-brand">${r.stops_count} Stops</span>
+                                <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-brand/10 text-brand whitespace-nowrap">${r.stops_count} Stops</span>
                             </div>
                             <p class="text-xs text-slate-500 mt-1">${escapeHtml(r.description || 'No description provided')}</p>
                         </div>
-                        <div class="flex items-center gap-2">
-                            <button type="button" onclick="window.KambusAdmin.previewRouteRoadMap(${r.route_id})" class="px-3 py-1.5 bg-brand hover:bg-brandDark text-white font-bold rounded text-xs flex items-center gap-1.5 shadow-2xs">
-                                <svg class="w-4 h-4 shrink-0 inline mr-1" aria-hidden="true"><use href="icons.svg#icon-route"/></svg> View Road Map
+                        <div class="flex items-center gap-2 shrink-0 whitespace-nowrap">
+                            <button type="button" onclick="window.KambusAdmin.openEditRouteModal(${idArg(r.route_id)})" class="px-2.5 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold rounded text-xs flex items-center gap-1 transition" title="Edit Route Details">
+                                <svg class="w-3.5 h-3.5 shrink-0" aria-hidden="true"><use href="icons.svg#icon-pen"/></svg> Edit
                             </button>
-                            <button type="button" onclick="window.KambusAdmin.deleteRoute(${r.route_id}, ${jsArg(r.name)})" class="text-slate-300 hover:text-danger p-1.5 transition" title="Delete Route">
+                            <button type="button" onclick="window.KambusAdmin.previewRouteRoadMap(${idArg(r.route_id)})" class="px-3 py-1.5 bg-brand hover:bg-brandDark text-white font-bold rounded text-xs flex items-center gap-1.5 shadow-2xs">
+                                <svg class="w-4 h-4 shrink-0 inline mr-1" aria-hidden="true"><use href="icons.svg#icon-route"/></svg> View map
+                            </button>
+                            <button type="button" onclick="window.KambusAdmin.deleteRoute(${idArg(r.route_id)}, ${jsArg(r.name)})" class="text-slate-500 hover:text-danger p-1.5 transition" title="Delete Route" aria-label="Delete route">
                                 <svg class="w-4 h-4 shrink-0" aria-hidden="true"><use href="icons.svg#icon-trash"/></svg>
                             </button>
                         </div>
                     </div>
 
-                    <!-- Stops Timeline List with Reorder Controls (BUG-009) -->
-                    <div class="mt-4 pt-3 border-t border-slate-100">
-                        <div class="flex items-center justify-between mb-2">
-                            <span class="text-[11px] font-black uppercase text-slate-400">Route Sequence (Transit stops to KITSW)</span>
-                        </div>
-                        <div class="flex items-center gap-2 overflow-x-auto pb-2">
-                            ${(r.stops || []).map((stop, idx, arr) => `
-                                <div class="flex items-center gap-1.5 bg-slate-50 border border-slate-200/80 rounded px-2.5 py-1.5 shrink-0 text-xs">
-                                    <span class="font-black text-brand">#${stop.stop_order}</span>
-                                    <span class="font-bold text-slate-800">${escapeHtml(stop.name)}</span>
-                                    <div class="flex items-center gap-0.5 ml-1">
-                                        ${idx > 0 ? `<button onclick="window.KambusAdmin.reorderRouteStop(${r.route_id}, ${stop.stop_id}, 'up')" class="px-1 text-slate-400 hover:text-brand font-bold" title="Move earlier">&larr;</button>` : ''}
-                                        ${idx < arr.length - 1 ? `<button onclick="window.KambusAdmin.reorderRouteStop(${r.route_id}, ${stop.stop_id}, 'down')" class="px-1 text-slate-400 hover:text-brand font-bold" title="Move later">&rarr;</button>` : ''}
-                                    </div>
-                                </div>
-                            `).join("<span class='text-slate-300 font-bold'>&rarr;</span>") || '<span class="text-slate-400 text-xs">No stops created for this route yet.</span>'}
-                        </div>
-                    </div>
+                    <!-- Stops in driving order, each with buttons to move it (BUG-009) -->
+                    ${(r.stops || []).length === 0 ? '<p class="mt-3 text-slate-400 text-xs">No stops on this route yet.</p>' : `
+                    <details class="route-stops" data-route-id="${escapeHtml(r.route_id)}" ${openRoutes.has(String(r.route_id)) ? 'open' : ''}>
+                        <summary>Stops in order</summary>
+                        <ol>
+                            ${r.stops.map((stop, idx, arr) => `
+                                <li>
+                                    <b>${idx + 1}</b>
+                                    <span>${escapeHtml(stop.name)}</span>
+                                    <button type="button" ${idx === 0 ? 'disabled' : ''} onclick="window.KambusAdmin.reorderRouteStop(${idArg(r.route_id)}, ${idArg(stop.stop_id)}, 'up')" aria-label="Move ${escapeHtml(stop.name)} earlier" title="Move earlier">&uarr;</button>
+                                    <button type="button" ${idx === arr.length - 1 ? 'disabled' : ''} onclick="window.KambusAdmin.reorderRouteStop(${idArg(r.route_id)}, ${idArg(stop.stop_id)}, 'down')" aria-label="Move ${escapeHtml(stop.name)} later" title="Move later">&darr;</button>
+                                </li>
+                            `).join("")}
+                        </ol>
+                    </details>`}
                 </div>
             `).join("");
         } catch (e) {
@@ -2425,6 +3892,57 @@
         }
     }
 
+    function openEditRouteModal(routeId) {
+        const route = cachedRoutes.find(r => r.route_id === routeId);
+        if (!route) return;
+
+        document.getElementById("editRouteId").value = route.route_id;
+        document.getElementById("editRouteName").value = route.name || "";
+        document.getElementById("editRouteDescription").value = route.description || "";
+
+        document.getElementById("editRouteModal")?.classList.remove("hidden");
+    }
+
+    async function submitEditRoute(event) {
+        event.preventDefault();
+        const form = event.target;
+        const routeId = form.route_id.value;
+        const name = form.name.value.trim();
+        const description = form.description.value.trim();
+        const submitBtn = document.getElementById("btnSubmitEditRoute");
+
+        if (!name) {
+            showToast("warning", "Validation", "Route name is required.");
+            return;
+        }
+
+        try {
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.textContent = "Saving...";
+            }
+
+            await apiRequest(`/admin/routes/${routeId}`, {
+                method: "PATCH",
+                body: {
+                    name,
+                    description: description || null
+                }
+            });
+
+            showToast("success", "Route Updated", `Route "${name}" updated successfully.`);
+            document.getElementById("editRouteModal")?.classList.add("hidden");
+            loadRoutes();
+        } catch (e) {
+            showToast("error", "Update Failed", e.message);
+        } finally {
+            if (submitBtn) {
+                submitBtn.disabled = false;
+                submitBtn.textContent = "Save Route";
+            }
+        }
+    }
+
     async function deleteRoute(routeId, routeName) {
         const confirmed = await confirm(`Are you sure you want to delete route "${routeName}"? Stops and bus links will be cleared.`);
         if (!confirmed) return;
@@ -2450,9 +3968,10 @@
             if (!container) return;
 
             if (!routeMap) {
-                routeMap = L.map("routePreviewMap").setView(COLLEGE_COORDS, 13);
+                routeMap = L.map("routePreviewMap").setView(collegeCoords() || DEFAULT_MAP_CENTER, 13);
                 L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-                    attribution: "&copy; OpenStreetMap contributors"
+                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+                    maxZoom: 19
                 }).addTo(routeMap);
             } else {
                 routeMap.invalidateSize();
@@ -2463,13 +3982,8 @@
             routeMapLayers = [];
 
             // Add College Pin
-            const collegeIcon = L.divIcon({
-                className: "",
-                html: `<div style="background:var(--navy);color:#fff;border-radius:4px;padding:4px 8px;font-size:11px;font-weight:700;border:1px solid var(--line);display:flex;align-items:center;gap:4px;"><svg style="width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:2;"><use href="icons.svg#icon-kambus"/></svg> KITSW College</div>`,
-                iconSize: [110, 24]
-            });
-            const collegeMarker = L.marker(COLLEGE_COORDS, { icon: collegeIcon }).addTo(routeMap);
-            routeMapLayers.push(collegeMarker);
+            const collegeAt = collegeCoords();
+            if (collegeAt) routeMapLayers.push(L.marker(collegeAt, { icon: collegePinIcon() }).addTo(routeMap));
 
             const stops = route.stops || [];
             const latLngs = [];
@@ -2477,7 +3991,7 @@
             stops.forEach(s => {
                 const stopIcon = L.divIcon({
                     className: "",
-                    html: `<div style="background:#4F46E5;color:#fff;border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.3)">${s.stop_order}</div>`,
+                    html: `<div style="background:#4A6F79;color:#fff;border-radius:50%;width:26px;height:26px;display:flex;align-items:center;justify-content:center;font-size:11px;font-weight:900;border:2px solid #fff;box-shadow:0 2px 6px rgba(0,0,0,0.3)">${s.stop_order}</div>`,
                     iconSize: [26, 26]
                 });
                 const marker = L.marker([s.latitude, s.longitude], { icon: stopIcon })
@@ -2488,7 +4002,7 @@
             });
 
             if (latLngs.length > 0) {
-                latLngs.push(COLLEGE_COORDS);
+                if (collegeAt) latLngs.push(collegeAt);
                 drawOsrmRoadPolyline(routeMap, latLngs, routeMapLayers);
                 routeMap.fitBounds(L.latLngBounds(latLngs).pad(0.15));
             }
@@ -2506,15 +4020,15 @@
             if (data.routes && data.routes[0]) {
                 const geojson = data.routes[0].geometry;
                 const roadLine = L.geoJSON(geojson, {
-                    style: { color: "#4F46E5", weight: 5, opacity: 0.85 }
+                    style: { color: "#4A6F79", weight: 5, opacity: 0.85 }
                 }).addTo(mapInstance);
                 layerCollector.push(roadLine);
             } else {
-                const line = L.polyline(coordsList, { color: "#4F46E5", weight: 4, dashArray: "4, 6" }).addTo(mapInstance);
+                const line = L.polyline(coordsList, { color: "#4A6F79", weight: 4, dashArray: "4, 6" }).addTo(mapInstance);
                 layerCollector.push(line);
             }
         } catch {
-            const line = L.polyline(coordsList, { color: "#4F46E5", weight: 4, dashArray: "4, 6" }).addTo(mapInstance);
+            const line = L.polyline(coordsList, { color: "#4A6F79", weight: 4, dashArray: "4, 6" }).addTo(mapInstance);
             layerCollector.push(line);
         }
     }
@@ -2547,18 +4061,18 @@
     }
 
     async function loadComplaints() {
+        loadGroupRequests("complaint");
         const container = document.getElementById("complaintsList");
         if (!container) return;
-        container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">Loading complaints...</div>`;
 
-        await loadDriversDropdown();
+        loadDriversDropdown();
 
         try {
             const filterDriverSelect = document.getElementById("complaintFilterDriver");
             const filterDriverId = filterDriverSelect && filterDriverSelect.value ? filterDriverSelect.value : "";
             const endpoint = filterDriverId ? `/admin/complaints?driver_id=${filterDriverId}` : "/admin/complaints";
 
-            const data = await apiRequest(endpoint);
+            const data = await loadList(container, endpoint, `<div class="p-8 text-center text-xs text-slate-400">Loading complaints...</div>`, loadComplaints);
             cachedComplaints = data.complaints || [];
 
             // Update KPI Stats
@@ -2594,7 +4108,7 @@
         }
 
         if (complaints.length === 0) {
-            container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400 bg-white border border-slate-200/90 rounded">No complaints found matching the criteria.</div>`;
+            container.innerHTML = `<div class="kx-empty-card text-xs text-slate-400">No complaints</div>`;
             return;
         }
 
@@ -2605,7 +4119,7 @@
             const totalVotes = c.corroboration?.total_votes || 0;
 
             return `
-                <div class="bg-white border ${isCorroborated ? 'border-danger/20 bg-danger/10' : 'border-slate-200/90'} rounded p-5 shadow-xs space-y-3.5">
+                <div class="kx-card p-5 space-y-3.5 ${isCorroborated ? 'border-danger/30 bg-danger/10' : ''}">
                     <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-2.5">
                         <div>
                             <div class="flex items-center gap-2 flex-wrap">
@@ -2620,7 +4134,7 @@
                                     </span>
                                 ` : `
                                     <span class="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-slate-100 text-slate-600">
-                                        ${c.status.toUpperCase()}
+                                        ${escapeHtml(c.status.toUpperCase())}
                                     </span>
                                 `}
                             </div>
@@ -2672,12 +4186,12 @@
                         </div>
                         <div class="flex items-center gap-2">
                             ${isSuperAdmin() ? `
-                                <button type="button" onclick="window.KambusAdmin.openComplaintDetailModal(${c.complaint_id})" class="px-2.5 py-1 bg-brand/10 hover:bg-brand/10 border border-purple-200 text-brand font-bold text-[11px] rounded-lg transition flex items-center gap-1.5 shadow-2xs">
+                                <button type="button" onclick="window.KambusAdmin.openComplaintDetailModal(${idArg(c.complaint_id)})" class="px-2.5 py-1 bg-brand/10 hover:bg-brand/10 border border-purple-200 text-brand font-bold text-[11px] rounded-lg transition flex items-center gap-1.5 shadow-2xs">
                                     <svg class="w-3.5 h-3.5 shrink-0 inline mr-1" aria-hidden="true"><use href="icons.svg#icon-user-shield"/></svg> <span>Super-Admin Detail</span>
                                 </button>
                             ` : ''}
                             <span class="text-[11px] text-slate-400">
-                                #${c.complaint_id}
+                                #${escapeHtml(c.complaint_id)}
                             </span>
                         </div>
                     </div>
@@ -2720,7 +4234,7 @@
             } else {
                 if (votersListEl) {
                     votersListEl.innerHTML = voters.map(v => `
-                        <div class="p-2.5 rounded border ${v.vote === 'yes' ? 'border-ok/20 bg-ok/10' : 'border-slate-200 bg-slate-50'} flex items-center justify-between text-xs">
+                        <div class="p-2.5 rounded-xl border ${v.vote === 'yes' ? 'border-ok/30 bg-ok/10' : 'border-slate-200 bg-slate-50'} flex items-center justify-between text-xs">
                             <div>
                                 <p class="font-bold text-slate-900">${escapeHtml(v.student_name)} <span class="text-slate-500 font-normal">(${escapeHtml(v.roll_number || '—')})</span></p>
                                 <p class="text-[10px] text-slate-400">Dept: ${escapeHtml(v.department || '—')} • Voted ${formatDateTime(v.created_at)}</p>
@@ -2747,10 +4261,9 @@
         const container = document.getElementById("tempStopLogsList");
         if (!container) return;
 
-        container.innerHTML = `<tr><td colspan="8" class="p-8 text-center text-xs text-slate-400">Loading temporary stop logs...</td></tr>`;
 
         try {
-            const data = await apiRequest("/admin/temporary-stop-requests");
+            const data = await loadList(container, "/admin/temporary-stop-requests", `<tr><td colspan="8" class="p-8 text-center text-xs text-slate-400">Loading temporary stop logs...</td></tr>`, loadTemporaryStopLogs);
             cachedTempStopLogs = Array.isArray(data) ? data : [];
             filterTempStopLogs();
         } catch (e) {
@@ -2786,6 +4299,8 @@
                 ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-brand/10 text-brand">SCHEDULED</span>'
                 : l.status === "approved"
                 ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-ok/10 text-ok">APPROVED</span>'
+                : l.status === "approved_scheduled"
+                ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-sky-100 text-sky-700">APPROVED · NOT STARTED</span>'
                 : l.status === "pending_admin_approval"
                 ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-700">PENDING APPROVAL</span>'
                 : l.status === "rejected"
@@ -2817,7 +4332,7 @@
                     <td class="px-4 py-3">${statusBadge}</td>
                     <td class="px-4 py-3 text-right">
                         ${approvalActions}
-                        <button type="button" onclick="window.KambusAdmin.deleteTemporaryStopChange(${Number(l.request_id)})" class="p-1 text-slate-300 hover:text-danger transition" title="Delete this stop change">
+                        <button type="button" onclick="window.KambusAdmin.deleteTemporaryStopChange(${Number(l.request_id)})" class="p-1 text-slate-500 hover:text-danger transition" title="Delete this stop change">
                             <svg class="w-4 h-4 shrink-0" aria-hidden="true"><use href="icons.svg#icon-trash"/></svg>
                         </button>
                     </td>
@@ -2862,8 +4377,152 @@
             await apiRequest(`/admin/temporary-stop-requests/${requestId}`, { method: "DELETE" });
             showToast("success", "Deleted", "Temporary stop change deleted.");
             loadTemporaryStopLogs();
+            if (typeof loadPermanentStopRequests === "function") loadPermanentStopRequests();
         } catch (e) {
             showToast("error", "Delete Failed", e.message);
+        }
+    }
+
+    // =========================================================================
+    // 6e. PERMANENT STOP CHANGE REQUESTS
+    // =========================================================================
+
+    let cachedPermanentStopRequests = [];
+
+    async function loadPermanentStopRequests() {
+        const container = document.getElementById("permStopRequestsList");
+        const badge = document.getElementById("permStopNavBadge");
+        const loadingHtml = `<tr><td colspan="8" class="p-8 text-center text-xs text-slate-400">Loading permanent stop change requests...</td></tr>`;
+
+        try {
+            const data = await (container
+                ? loadList(container, "/admin/permanent-stop-requests", loadingHtml, loadPermanentStopRequests)
+                : cachedGet("/admin/permanent-stop-requests", loadPermanentStopRequests));
+            cachedPermanentStopRequests = Array.isArray(data) ? data : [];
+            const pendingCount = cachedPermanentStopRequests.filter(r => r.status === "pending_admin_approval").length;
+            if (badge) {
+                if (pendingCount > 0) {
+                    badge.textContent = String(pendingCount);
+                    badge.classList.remove("hidden");
+                } else {
+                    badge.classList.add("hidden");
+                }
+            }
+            filterPermanentStopRequests();
+        } catch (e) {
+            if (container) {
+                container.innerHTML = `<tr><td colspan="8" class="p-8 text-center text-xs text-danger">Failed to load permanent stop change requests: ${escapeHtml(e.message)}</td></tr>`;
+            }
+        }
+    }
+
+    function filterPermanentStopRequests() {
+        const container = document.getElementById("permStopRequestsList");
+        if (!container) return;
+
+        const filterStatus = document.getElementById("permStopFilterStatus")?.value || "all";
+        let requests = [...cachedPermanentStopRequests];
+
+        if (filterStatus !== "all") {
+            requests = requests.filter(r => r.status === filterStatus
+                || (filterStatus === "approved" && r.status === "approved_scheduled"));
+        }
+
+        if (requests.length === 0) {
+            container.innerHTML = `<tr><td colspan="8" class="p-8 text-center text-xs text-slate-400">No permanent stop change requests found.</td></tr>`;
+            return;
+        }
+
+        container.innerHTML = requests.map(r => {
+            const statusBadge = r.status === "approved"
+                ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-emerald-100 text-emerald-800">APPROVED</span>'
+                : r.status === "approved_scheduled"
+                ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-sky-100 text-sky-800">APPROVED · STARTS ${escapeHtml(r.effective_date || '')}</span>`
+                : r.status === "pending_admin_approval"
+                ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-amber-100 text-amber-800">PENDING APPROVAL</span>'
+                : r.status === "rejected"
+                ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-rose-100 text-rose-800">REJECTED</span>'
+                : `<span class="px-2 py-0.5 rounded-full text-[10px] font-black bg-slate-100 text-slate-600">${escapeHtml(r.status.toUpperCase())}</span>`;
+
+            const reasonDisplay = r.admin_notes
+                ? `<span class="text-slate-700 font-medium">${escapeHtml(r.reason || '—')}</span><div class="text-[10px] text-rose-600 mt-0.5 font-semibold">Note: ${escapeHtml(r.admin_notes)}</div>`
+                : `<span class="text-slate-600">${escapeHtml(r.reason || '—')}</span>`;
+
+            const isPending = r.status === "pending_admin_approval" || r.status === "pending";
+            const reqId = Number(r.request_id || r.id);
+            const actions = r.status === "approved_scheduled"
+                ? `
+                    <button type="button" onclick="window.KambusAdmin.rejectPermanentStopRequest(${idArg(reqId)})" style="display:inline-flex;align-items:center;justify-content:center;background:#ffffff;color:#B02A34;padding:5px 10px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;border:1px solid #F0C4C7;" title="Withdraw approval before it starts">Withdraw</button>
+                  `
+                : isPending
+                ? `
+                    <button type="button" onclick="window.KambusAdmin.approvePermanentStopRequest(${idArg(reqId)})" style="display:inline-flex;align-items:center;justify-content:center;background:#256B4C;color:#ffffff;padding:5px 10px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;border:none;margin-right:6px;box-shadow:0 1px 2px rgba(0,0,0,0.05);" title="Approve Request">Approve</button>
+                    <button type="button" onclick="window.KambusAdmin.rejectPermanentStopRequest(${idArg(reqId)})" style="display:inline-flex;align-items:center;justify-content:center;background:#B02A34;color:#ffffff;padding:5px 10px;border-radius:6px;font-size:11px;font-weight:700;cursor:pointer;border:none;box-shadow:0 1px 2px rgba(0,0,0,0.05);" title="Reject Request">Reject</button>
+                  `
+                : `
+                    <span class="text-[11px] text-slate-400 font-semibold">—</span>
+                  `;
+
+            let desiredDisplay = `<span class="font-bold text-navy">${escapeHtml(r.desired_stop_name || '—')}</span>`;
+            if (r.morning_stop_name || r.evening_stop_name) {
+                const parts = [];
+                if (r.morning_stop_name) {
+                    parts.push(`<div class="text-[11px]"><span class="text-emerald-700 font-bold uppercase text-[10px]">Morning:</span> <span class="font-bold text-slate-800">${escapeHtml(r.morning_stop_name)}</span></div>`);
+                }
+                if (r.evening_stop_name) {
+                    parts.push(`<div class="text-[11px]"><span class="text-rose-700 font-bold uppercase text-[10px]">Evening:</span> <span class="font-bold text-slate-800">${escapeHtml(r.evening_stop_name)}</span></div>`);
+                }
+                desiredDisplay = parts.join("");
+            }
+            if (r.selected_latitude && r.selected_longitude) {
+                desiredDisplay += `<div class="text-[10px] text-slate-400 font-mono mt-0.5">${Number(r.selected_latitude).toFixed(5)}, ${Number(r.selected_longitude).toFixed(5)}</div>`;
+            }
+
+            return `
+                <tr class="border-b border-slate-100 hover:bg-slate-50/50">
+                    <td class="px-4 py-3 font-bold text-slate-900">
+                        ${escapeHtml(r.student_name)}
+                        <span class="text-slate-400 font-normal">(${escapeHtml(r.student_roll_number || '—')})</span>
+                    </td>
+                    <td class="px-4 py-3 text-slate-600">${escapeHtml(r.original_stop_name || '—')}</td>
+                    <td class="px-4 py-3">${desiredDisplay}</td>
+                    <td class="px-4 py-3 font-bold text-slate-800">${escapeHtml(r.target_bus_number ? 'Bus ' + r.target_bus_number : '—')}</td>
+                    <td class="px-4 py-3 font-mono text-[11px] text-slate-500">${escapeHtml(r.effective_date || '—')}</td>
+                    <td class="px-4 py-3 text-xs max-w-xs">${reasonDisplay}</td>
+                    <td class="px-4 py-3">${statusBadge}</td>
+                    <td class="px-4 py-3 text-right whitespace-nowrap">${actions}</td>
+                </tr>
+            `;
+        }).join("");
+    }
+
+    async function approvePermanentStopRequest(requestId) {
+        try {
+            const result = await apiRequest(`/admin/permanent-stop-requests/${requestId}/approve`, { method: "POST" });
+            showToast("success", "Approved", (result && result.status === "approved_scheduled")
+                ? `Approved. The student's new stop starts on ${result.effective_date}.`
+                : "Permanent stop change approved. Student regular stop updated.");
+            loadPermanentStopRequests();
+            if (typeof loadTemporaryStopLogs === "function") loadTemporaryStopLogs();
+        } catch (e) {
+            showToast("error", "Approval Failed", e.message);
+        }
+    }
+
+    async function rejectPermanentStopRequest(requestId) {
+        try {
+            const reason = await prompt("Enter reason for rejection (optional):");
+            if (reason === null || reason === undefined) return;
+            const trimmedReason = typeof reason === "string" ? reason.trim() : String(reason).trim();
+            await apiRequest(`/admin/permanent-stop-requests/${requestId}/reject`, {
+                method: "POST",
+                body: JSON.stringify({ reason: trimmedReason || undefined })
+            });
+            showToast("info", "Rejected", "Permanent stop change request rejected.");
+            loadPermanentStopRequests();
+            if (typeof loadTemporaryStopLogs === "function") loadTemporaryStopLogs();
+        } catch (e) {
+            showToast("error", "Rejection Failed", e.message);
         }
     }
 
@@ -2875,10 +4534,9 @@
         const container = document.getElementById("geofenceLogsList");
         if (!container) return;
 
-        container.innerHTML = `<tr><td colspan="4" class="p-8 text-center text-xs text-slate-400">Loading geofence entry logs...</td></tr>`;
 
         try {
-            const data = await apiRequest("/admin/geofence-logs");
+            const data = await loadList(container, "/admin/geofence-logs", `<tr><td colspan="4" class="p-8 text-center text-xs text-slate-400">Loading geofence entry logs...</td></tr>`, loadGeofenceLogs);
             const logs = data.logs || [];
 
             if (logs.length === 0) {
@@ -2908,6 +4566,182 @@
     }
 
     // =========================================================================
+    // COLLEGE LOCATION (each college's own admin, or the super-admin for any)
+    // =========================================================================
+
+    let collegeMap = null;
+    let collegeMapMarker = null;
+    let collegeBeingPlaced = null;
+    let liveCollegeMarker = null;
+
+    function activeCollege() {
+        const id = isPlatformSuperAdmin() ? getSelectedCampusId() : getJwtPayload()?.campus_id;
+        return (cachedCampuses || []).find(c => c.id === id) || null;
+    }
+
+    /** [lat, lng] of a college, or null while nobody has placed it. */
+    function collegeCoords(college = activeCollege()) {
+        if (college && college.location === undefined) return DEFAULT_MAP_CENTER;  // older server
+        const place = college?.location;
+        return place ? [Number(place.latitude), Number(place.longitude)] : null;
+    }
+
+    function collegePinIcon() {
+        return L.divIcon({
+            className: "",
+            html: `<div style="background:var(--navy);color:#fff;border-radius:4px;padding:4px 8px;font-size:11px;font-weight:700;border:1px solid var(--line);display:flex;align-items:center;gap:4px;"><svg style="width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:2;"><use href="icons.svg#icon-kambus"/></svg> College</div>`,
+            iconSize: [110, 24]
+        });
+    }
+
+    function drawLiveCollege() {
+        if (!liveMap) return;
+        const at = collegeCoords();
+        if (liveCollegeMarker) liveMap.removeLayer(liveCollegeMarker);
+        liveCollegeMarker = at ? L.marker(at, { icon: collegePinIcon() }).addTo(liveMap) : null;
+    }
+
+    /** Called whenever the college list or the chosen college changes. */
+    function refreshCollegeLocation() {
+        const college = activeCollege();
+        document.getElementById("collegeLocationNotice")?.classList.toggle("hidden", !college || Boolean(collegeCoords(college)));
+        document.getElementById("btnCollegeLocation")?.classList.toggle("hidden", !college);
+        drawLiveCollege();
+    }
+
+    function setCollegePin(lat, lng, move = false) {
+        if (!collegeMap) return;
+        if (collegeMapMarker) {
+            collegeMapMarker.setLatLng([lat, lng]);
+        } else {
+            collegeMapMarker = L.marker([lat, lng], { draggable: true, icon: createStopPickerIcon("#173541") }).addTo(collegeMap);
+            collegeMapMarker.on("dragend", e => {
+                const at = e.target.getLatLng();
+                setCollegePin(at.lat, at.lng);
+            });
+        }
+        if (move) collegeMap.setView([lat, lng], 16);
+        document.getElementById("collegeLocationText").textContent = `${lat.toFixed(5)}, ${lng.toFixed(5)}`;
+        document.getElementById("btnSaveCollegeLocation").disabled = false;
+    }
+
+    function openCollegeLocationModal(campusId = null) {
+        const college = campusId ? cachedCampuses.find(c => c.id === campusId) : activeCollege();
+        if (!college) {
+            showToast("error", "Choose a college", "Select a college at the top first.");
+            return;
+        }
+        collegeBeingPlaced = college;
+        document.getElementById("collegeLocationName").textContent = college.name;
+        document.getElementById("collegeLocationText").textContent = "Not set yet";
+        document.getElementById("collegeSearch").value = "";
+        document.getElementById("collegeSearchResults").replaceChildren();
+        document.getElementById("collegeLocationError").classList.add("hidden");
+        document.getElementById("btnSaveCollegeLocation").disabled = true;
+        document.getElementById("collegeLocationModal").classList.remove("hidden");
+
+        setTimeout(() => {
+            const at = collegeCoords(college);
+            if (!collegeMap) {
+                collegeMap = L.map("collegeLocationMap");
+                L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
+                    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+                    maxZoom: 19
+                }).addTo(collegeMap);
+                collegeMap.on("click", e => setCollegePin(e.latlng.lat, e.latlng.lng));
+            }
+            collegeMap.invalidateSize();
+            if (collegeMapMarker) {
+                collegeMap.removeLayer(collegeMapMarker);
+                collegeMapMarker = null;
+            }
+            collegeMap.setView(at || DEFAULT_MAP_CENTER, at ? 16 : 6);
+            if (at) setCollegePin(at[0], at[1]);
+        }, 150);
+    }
+
+    function closeCollegeLocationModal() {
+        document.getElementById("collegeLocationModal")?.classList.add("hidden");
+        collegeBeingPlaced = null;
+    }
+
+    function showCollegeLocationError(text) {
+        const box = document.getElementById("collegeLocationError");
+        box.textContent = text;
+        box.classList.toggle("hidden", !text);
+    }
+
+    /** "17.98, 79.53" as copied from Google Maps, or null. */
+    function parseCoordinates(text) {
+        const match = String(text).trim().match(/^\(?\s*(-?\d{1,2}(?:\.\d+)?)\s*,\s*(-?\d{1,3}(?:\.\d+)?)\s*\)?$/);
+        if (!match) return null;
+        const lat = Number(match[1]);
+        const lng = Number(match[2]);
+        return Math.abs(lat) <= 90 && Math.abs(lng) <= 180 ? [lat, lng] : null;
+    }
+
+    async function searchCollegePlace(event) {
+        event.preventDefault();
+        const text = document.getElementById("collegeSearch").value.trim();
+        const results = document.getElementById("collegeSearchResults");
+        results.replaceChildren();
+        showCollegeLocationError("");
+        if (!text) return;
+        const typed = parseCoordinates(text);
+        if (typed) {
+            setCollegePin(typed[0], typed[1], true);
+            return;
+        }
+        try {
+            const res = await fetch(`https://nominatim.openstreetmap.org/search?format=json&limit=5&q=${encodeURIComponent(text)}`);
+            if (!res.ok) throw new Error();
+            const places = await res.json();
+            if (!places.length) {
+                showCollegeLocationError("Nothing found. Try the town name, then move the map and tap the gate.");
+                return;
+            }
+            places.forEach(place => {
+                const button = document.createElement("button");
+                button.type = "button";
+                button.className = "w-full text-left px-3 py-2.5 border-b border-line text-xs text-navy";
+                button.textContent = place.display_name;
+                button.onclick = () => {
+                    results.replaceChildren();
+                    setCollegePin(Number(place.lat), Number(place.lon), true);
+                };
+                results.appendChild(button);
+            });
+        } catch (_) {
+            showCollegeLocationError("Search is not available right now. Move the map and tap the gate.");
+        }
+    }
+
+    async function saveCollegeLocation() {
+        const college = collegeBeingPlaced;
+        if (!college || !collegeMapMarker) return;
+        const at = collegeMapMarker.getLatLng().wrap();
+        const button = document.getElementById("btnSaveCollegeLocation");
+        button.disabled = true;
+        showCollegeLocationError("");
+        try {
+            const saved = await apiRequest(`/admin/campus-location?campus_id=${college.id}`, {
+                method: "PUT",
+                body: { latitude: at.lat, longitude: at.lng }
+            });
+            college.location = saved.location;
+            const cached = cachedCampuses.find(c => c.id === college.id);
+            if (cached) cached.location = saved.location;
+            closeCollegeLocationModal();
+            refreshCollegeLocation();
+            showToast("success", "Location saved", `Maps and routes of ${college.name} now use this place.`);
+            if (activeSection === "campuses") loadCampuses();
+        } catch (error) {
+            showCollegeLocationError(typeof error.message === "string" ? error.message : "Could not save. Please try again.");
+            button.disabled = false;
+        }
+    }
+
+    // =========================================================================
     // 7. LIVE FLEET MONITORING MAP
     // =========================================================================
 
@@ -2916,17 +4750,13 @@
         if (!container) return;
 
         if (!liveMap) {
-            liveMap = L.map("adminLiveMap").setView(COLLEGE_COORDS, 13);
+            liveMap = L.map("adminLiveMap").setView(collegeCoords() || DEFAULT_MAP_CENTER, 13);
             L.tileLayer("https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png", {
-                attribution: "&copy; OpenStreetMap contributors"
+                attribution: '&copy; <a href="https://www.openstreetmap.org/copyright">OpenStreetMap</a> contributors',
+                maxZoom: 19
             }).addTo(liveMap);
 
-            const collegeIcon = L.divIcon({
-                className: "",
-                html: `<div style="background:var(--navy);color:#fff;border-radius:4px;padding:4px 8px;font-size:11px;font-weight:700;border:1px solid var(--line);display:flex;align-items:center;gap:4px;"><svg style="width:12px;height:12px;fill:none;stroke:currentColor;stroke-width:2;"><use href="icons.svg#icon-kambus"/></svg> KITSW College</div>`,
-                iconSize: [110, 24]
-            });
-            L.marker(COLLEGE_COORDS, { icon: collegeIcon }).addTo(liveMap);
+            drawLiveCollege();
         } else {
             liveMap.invalidateSize();
         }
@@ -2945,6 +4775,7 @@
 
             // Track which bus IDs are still active this poll cycle
             const activeBusIds = new Set();
+            const jams = [];
 
             buses.forEach(bus => {
                 const isActive = bus.trip_status === "active" &&
@@ -2958,24 +4789,30 @@
                     const lat = bus.latest_location.latitude;
                     const lng = bus.latest_location.longitude;
 
+                    const traffic = bus.traffic || null;
+                    const delay = window.KambusTraffic?.delayMinutes(traffic) || 0;
+                    if (traffic?.status === "ready") jams.push(...(traffic.jams || []));
+
                     const busIcon = L.divIcon({
                         className: "",
                         html: `
                             <div style="
-                                background: #10B981;
+                                background: #173541;
                                 color: #ffffff;
                                 border-radius: 12px;
                                 padding: 4px 8px;
                                 font-size: 11px;
-                                font-weight: 900;
+                                font-weight: 600;
+                                white-space: nowrap;
                                 border: 2px solid #ffffff;
-                                display: flex; align-items: center; gap: 4px;
+                                display: inline-flex; align-items: center; gap: 4px;
                                 box-shadow: 0 3px 8px rgba(0,0,0,0.35);
                             ">
                                 <span>Bus ${escapeHtml(bus.bus_number)}</span>
+                                ${delay ? `<span style="background:#fdf0d9;color:#7a4a06;border-radius:7px;padding:1px 6px;">${delay} min delay</span>` : ""}
                             </div>
                         `,
-                        iconSize: [90, 28]
+                        iconSize: [delay ? 160 : 90, 28]
                     });
 
                     if (liveBusMarkers[bus.bus_id]) {
@@ -2988,6 +4825,18 @@
                     }
                 }
             });
+
+            // Open on the running buses once; after that the admin moves the map.
+            const points = Object.values(liveBusMarkers).map(m => m.getLatLng());
+            if (!liveMapFitted && points.length) {
+                liveMapFitted = true;
+                liveMap.fitBounds(L.latLngBounds([...points, ...(collegeCoords() ? [collegeCoords()] : [])]), { padding: [60, 60], maxZoom: 15 });
+            }
+
+            if (window.KambusTraffic) {
+                if (!liveTrafficLayer) liveTrafficLayer = L.layerGroup().addTo(liveMap);
+                window.KambusTraffic.draw(L, liveTrafficLayer, { status: "ready", jams });
+            }
 
             // Remove markers for buses that are no longer active
             Object.keys(liveBusMarkers).forEach(busId => {
@@ -3040,6 +4889,8 @@
         }
     };
 
+    let composerReady = Promise.resolve();
+
     async function initAnnouncementComposer() {
         await Promise.all([loadBusesDropdown(), loadRoutesDropdown()]);
         onAnnouncementTargetTypeChanged();
@@ -3047,21 +4898,31 @@
         calculateAffectedStudents();
     }
 
+    async function loadAnnouncementStudentsDropdown() {
+        const studentSelect = document.getElementById("announcementTargetStudent");
+        if (!studentSelect || studentSelect.options.length > 1) return;
+        try {
+            const data = await apiRequest("/admin/students");
+            const students = data.students || [];
+            studentSelect.innerHTML = '<option value="">Select Student</option>' +
+                students.map(s => `<option value="${s.id || s.student_id}">${escapeHtml(s.name || s.student_name)} (${escapeHtml(s.roll_number)})</option>`).join("");
+        } catch (e) {
+            console.warn("Failed to load students for announcement target:", e);
+        }
+    }
+
     function onAnnouncementTargetTypeChanged() {
         const targetType = document.getElementById("announcementTargetType")?.value || "all";
         const busCol = document.getElementById("targetBusCol");
         const routeCol = document.getElementById("targetRouteCol");
+        const studentCol = document.getElementById("targetStudentCol");
 
-        if (busCol && routeCol) {
-            if (targetType === "bus") {
-                busCol.classList.remove("hidden");
-                routeCol.classList.add("hidden");
-            } else if (targetType === "route") {
-                routeCol.classList.remove("hidden");
-                busCol.classList.add("hidden");
-            } else {
-                busCol.classList.add("hidden");
-                routeCol.classList.add("hidden");
+        if (busCol) busCol.classList.toggle("hidden", targetType !== "bus");
+        if (routeCol) routeCol.classList.toggle("hidden", targetType !== "route");
+        if (studentCol) {
+            studentCol.classList.toggle("hidden", targetType !== "student");
+            if (targetType === "student") {
+                loadAnnouncementStudentsDropdown();
             }
         }
         calculateAffectedStudents();
@@ -3070,13 +4931,16 @@
 
     function updateAnnouncementTemplateFields() {
         const select = document.getElementById("announcementTemplateSelect");
-        const templateKey = select?.value || "TEMPLATE_A";
+        const templateKey = select?.value || "CUSTOM";
         const container = document.getElementById("templateFieldsContainer");
         if (!container) return;
 
         let fieldsHtml = "";
 
         switch (templateKey) {
+            case "CUSTOM":
+                fieldsHtml = `<p class="text-xs text-ink-muted">Compose your custom announcement headline and message below.</p>`;
+                break;
             case "TEMPLATE_A":
                 fieldsHtml = `
                     <div class="grid grid-cols-2 gap-3">
@@ -3092,18 +4956,19 @@
                 `;
                 break;
             case "TEMPLATE_B":
+            case "TEMPLATE_D":
                 fieldsHtml = `
                     <div class="grid grid-cols-1 sm:grid-cols-2 gap-3">
                         <div>
                             <label class="block text-xs font-bold text-slate-700 mb-1">Source Bus</label>
                             <select id="annFieldSourceBus" class="bus-select-dropdown w-full p-2.5 border border-slate-300 rounded text-xs" onchange="window.KambusAdmin.previewAnnouncementText(); window.KambusAdmin.calculateAffectedStudents()">
-                                <option value="">-- Select Source Bus --</option>
+                                <option value="">Select Source Bus</option>
                             </select>
                         </div>
                         <div>
                             <label class="block text-xs font-bold text-slate-700 mb-1">Replacement Bus</label>
                             <select id="annFieldReplacementBusSelect" class="bus-select-dropdown w-full p-2.5 border border-slate-300 rounded text-xs" onchange="window.KambusAdmin.previewAnnouncementText()">
-                                <option value="">-- Select Replacement Bus --</option>
+                                <option value="">Select Replacement Bus</option>
                             </select>
                         </div>
                     </div>
@@ -3117,6 +4982,12 @@
                             <input type="date" id="annFieldEndDate" value="${new Date().toISOString().split('T')[0]}" class="w-full p-2.5 border border-slate-300 rounded text-xs" onchange="window.KambusAdmin.previewAnnouncementText()">
                         </div>
                     </div>
+                    <div class="mt-2.5">
+                        <label class="flex items-center gap-2 text-xs text-navy font-semibold cursor-pointer">
+                            <input type="checkbox" id="annFieldMarkUnderRepair" class="rounded border-slate-300">
+                            <span>Mark source bus as under repair / inactive</span>
+                        </label>
+                    </div>
                 `;
                 break;
             case "TEMPLATE_C":
@@ -3125,20 +4996,6 @@
                     <div>
                         <label class="block text-xs font-bold text-slate-700 mb-1">Effective Date</label>
                         <input type="date" id="annFieldDate" value="${new Date().toISOString().split('T')[0]}" class="w-full p-2.5 border border-slate-300 rounded text-xs" oninput="window.KambusAdmin.previewAnnouncementText()">
-                    </div>
-                `;
-                break;
-            case "TEMPLATE_D":
-                fieldsHtml = `
-                    <div class="grid grid-cols-2 gap-3">
-                        <div>
-                            <label class="block text-xs font-bold text-slate-700 mb-1">Replacement Bus</label>
-                            <input type="text" id="annFieldReplacementBus" placeholder="e.g. 8" value="8" class="w-full p-2.5 border border-slate-300 rounded text-xs" oninput="window.KambusAdmin.previewAnnouncementText()">
-                        </div>
-                        <div>
-                            <label class="block text-xs font-bold text-slate-700 mb-1">Date</label>
-                            <input type="date" id="annFieldDate" value="${new Date().toISOString().split('T')[0]}" class="w-full p-2.5 border border-slate-300 rounded text-xs" oninput="window.KambusAdmin.previewAnnouncementText()">
-                        </div>
                     </div>
                 `;
                 break;
@@ -3162,7 +5019,7 @@
         }
 
         container.innerHTML = fieldsHtml;
-        if (templateKey === "TEMPLATE_B") {
+        if (templateKey === "TEMPLATE_B" || templateKey === "TEMPLATE_D") {
             loadBusesDropdown().then(previewAnnouncementText);
         }
         previewAnnouncementText();
@@ -3170,7 +5027,10 @@
 
     function previewAnnouncementText() {
         const select = document.getElementById("announcementTemplateSelect");
-        const templateKey = select?.value || "TEMPLATE_A";
+        const templateKey = select?.value || "CUSTOM";
+        if (templateKey === "CUSTOM") {
+            return;
+        }
         const config = ANNOUNCEMENT_TEMPLATES[templateKey] || ANNOUNCEMENT_TEMPLATES.TEMPLATE_A;
 
         let msg = config.template;
@@ -3193,11 +5053,13 @@
         const replacementBusInput = document.getElementById("annFieldReplacementBus");
         const sourceBusNumber = sourceBusSelect?.options[sourceBusSelect.selectedIndex]?.text.match(/Bus\s+([^\s(]+)/)?.[1] || "Source Bus";
         const replacementBusNumber = replacementBusSelect?.options[replacementBusSelect.selectedIndex]?.text.match(/Bus\s+([^\s(]+)/)?.[1] || replacementBusInput?.value || "Replacement Bus";
-        const startDate = document.getElementById("annFieldStartDate")?.value || "today";
+        const startDate = document.getElementById("annFieldStartDate")?.value || document.getElementById("annFieldDate")?.value || "today";
         const endDate = document.getElementById("annFieldEndDate")?.value || startDate;
 
         if (templateKey === "TEMPLATE_B") {
             msg = `🔄 Plot twist, Bus ${sourceBusNumber} fam — you're riding Bus ${replacementBusNumber} from ${startDate} to ${endDate}. Same squad, new chariot.`;
+        } else if (templateKey === "TEMPLATE_D") {
+            msg = `🔁 Bus ${sourceBusNumber} tagged out, Bus ${replacementBusNumber} tagged in — ${startDate} to ${endDate}. Don't get on the wrong one!`;
         }
 
         msg = msg.replace("{replacement_bus}", replacementBusNumber);
@@ -3216,7 +5078,7 @@
     }
 
     async function calculateAffectedStudents() {
-        const templateKey = document.getElementById("announcementTemplateSelect")?.value || "TEMPLATE_A";
+        const templateKey = document.getElementById("announcementTemplateSelect")?.value || "CUSTOM";
         let targetType = document.getElementById("announcementTargetType")?.value || "all";
         let targetId = null;
 
@@ -3228,6 +5090,9 @@
             if (targetId) targetId = parseInt(targetId);
         } else if (targetType === "route") {
             targetId = document.getElementById("announcementTargetRoute")?.value || null;
+            if (targetId) targetId = parseInt(targetId);
+        } else if (targetType === "student") {
+            targetId = document.getElementById("announcementTargetStudent")?.value || null;
             if (targetId) targetId = parseInt(targetId);
         }
 
@@ -3241,8 +5106,9 @@
             const countDisplay = document.getElementById("announcementRecipientCount");
             const btn = document.getElementById("btnBroadcastAnnouncement");
 
+            const label = targetType.includes("parent") ? "parent" : "student";
             if (countDisplay) {
-                countDisplay.textContent = `Reach: ${count} student${count === 1 ? "" : "s"}`;
+                countDisplay.textContent = `Reach: ${count} ${label}${count === 1 ? "" : "s"}`;
             }
             if (btn) {
                 btn.innerHTML = `<svg class="w-4 h-4 shrink-0 inline mr-1.5" aria-hidden="true"><use href="icons.svg#icon-paper-plane"/></svg> Send update to ${count}`;
@@ -3263,6 +5129,7 @@
 
         if (targetType === "bus") targetId = parseInt(document.getElementById("announcementTargetBus")?.value) || null;
         if (targetType === "route") targetId = parseInt(document.getElementById("announcementTargetRoute")?.value) || null;
+        if (targetType === "student") targetId = parseInt(document.getElementById("announcementTargetStudent")?.value) || null;
 
         if (!title || !message) {
             showToast("error", "Validation", "Title and message are required.");
@@ -3271,11 +5138,12 @@
 
         try {
             let res;
-            if (templateKey === "TEMPLATE_B") {
+            if (templateKey === "TEMPLATE_B" || templateKey === "TEMPLATE_D") {
                 const sourceBusId = parseInt(document.getElementById("annFieldSourceBus")?.value) || null;
                 const targetBusId = parseInt(document.getElementById("annFieldReplacementBusSelect")?.value) || null;
                 const startDate = document.getElementById("annFieldStartDate")?.value;
                 const endDate = document.getElementById("annFieldEndDate")?.value;
+                const markUnderRepair = Boolean(document.getElementById("annFieldMarkUnderRepair")?.checked);
 
                 if (!sourceBusId || !targetBusId || !startDate || !endDate) {
                     showToast("error", "Validation", "Source bus, replacement bus, start date, and end date are required.");
@@ -3291,7 +5159,19 @@
                         end_date: endDate,
                         title,
                         message,
-                        template_type: "TEMPLATE_B"
+                        template_type: templateKey,
+                        mark_source_under_repair: markUnderRepair
+                    }
+                });
+            } else if (templateKey === "CUSTOM") {
+                res = await apiRequest("/admin/notifications/custom", {
+                    method: "POST",
+                    body: {
+                        title: title,
+                        body: message,
+                        message: message,
+                        target_type: targetType,
+                        target_id: targetId
                     }
                 });
             } else {
@@ -3307,13 +5187,15 @@
                 });
             }
 
-            if (res.delivered === false) {
+            if (res.failure_count && res.failure_count > 0) {
+                showToast("warning", "Partial Reassignment", res.message);
+            } else if (res.delivered === false) {
                 showToast("warning", "Saved, but not delivered", res.warning || res.message);
             } else {
-                showToast("success", "Sent! 🎉", res.message);
+                showToast("success", "Sent", res.message);
             }
             loadAnnouncementHistory();
-            if (templateKey === "TEMPLATE_B") loadAdminBusChanges();
+            if (templateKey === "TEMPLATE_B" || templateKey === "TEMPLATE_D") loadAdminBusChanges();
         } catch (error) {
             showToast("error", "Couldn’t send", error.message);
         }
@@ -3324,13 +5206,13 @@
         if (!container) return;
 
         try {
-            const data = await apiRequest("/admin/notifications/history");
+            const data = await loadList(container, "/admin/notifications/history", null, loadAnnouncementHistory);
             const list = data.announcements || [];
 
             if (list.length === 0) {
                 container.innerHTML = `
                     <div class="announcement-empty">
-                        <div class="text-2xl mb-2" aria-hidden="true">📣</div>
+                        <svg class="w-8 h-8 mx-auto text-ink-muted/50 mb-2" aria-hidden="true"><use href="icons.svg#icon-bullhorn"/></svg>
                         <p class="text-xs font-semibold text-navy">Nothing sent yet</p>
                         <p class="text-[11px] mt-1">Your next update will show up here.</p>
                     </div>`;
@@ -3343,7 +5225,7 @@
                 <article class="announcement-card ${style.className}">
                     <div class="flex items-center justify-between gap-2">
                         <div class="flex items-center gap-2 min-w-0">
-                            <span aria-hidden="true">${style.icon}</span>
+                            <svg class="w-4 h-4 text-brand shrink-0" aria-hidden="true"><use href="icons.svg#icon-${style.icon}"/></svg>
                             <span class="text-xs font-black text-navy truncate">${escapeHtml(a.title)}</span>
                         </div>
                         <span class="shrink-0 px-2 py-0.5 rounded-full text-[10px] font-bold bg-white/75 text-brand border border-brand/10">${a.recipient_count} reached</span>
@@ -3365,7 +5247,7 @@
         if (!container) return;
 
         try {
-            const data = await apiRequest("/admin/bus-changes");
+            const data = await loadList(container, "/admin/bus-changes", null, loadAdminBusChanges);
             const changes = data.bus_changes || [];
 
             if (changes.length === 0) {
@@ -3374,12 +5256,12 @@
             }
 
             container.innerHTML = changes.map(change => `
-                <div class="p-3.5 bg-slate-50 border border-slate-200/80 rounded">
+                <div class="p-3.5 kx-card-sub">
                     <div class="flex items-center justify-between gap-2">
                         <span class="text-xs font-black text-slate-900">Bus ${escapeHtml(change.source_bus_number || "-")} → Bus ${escapeHtml(change.target_bus_number || "-")}</span>
                         <span class="px-2 py-0.5 rounded text-[10px] font-bold ${change.status === "active" ? "bg-ok/10 text-ok" : "bg-slate-200 text-slate-600"}">${escapeHtml(change.status)}</span>
                     </div>
-                    <p class="text-xs text-slate-600 mt-1">${escapeHtml(change.start_date)} to ${escapeHtml(change.end_date)}</p>
+                    <p class="text-xs text-slate-600 mt-1">${change.is_breakdown ? "Breakdown · " : ""}${escapeHtml(change.start_date)} to ${escapeHtml(change.end_date)}</p>
                     <div class="flex items-center justify-between text-[10px] text-slate-400 mt-2">
                         <span>${formatDateTime(change.created_at)}</span>
                         ${change.status === "active" ? `<button type="button" onclick="window.KambusAdmin.cancelAdminBusChange(${Number(change.id)})" class="px-2.5 py-1 bg-white text-danger border border-danger/20 hover:bg-danger/10 rounded text-[10px] font-bold">Cancel</button>` : ""}
@@ -3389,6 +5271,95 @@
         } catch (error) {
             container.innerHTML = `<div class="p-4 text-xs text-red-500">Failed to load bus changes: ${escapeHtml(error.message)}</div>`;
         }
+    }
+
+    // A bus drives another route for some days.
+    async function openRouteChangeModal() {
+        document.getElementById("routeChangeModal").classList.remove("hidden");
+        const today = new Date(Date.now() + 5.5 * 3600000).toISOString().slice(0, 10);
+        const tomorrow = new Date(Date.now() + 29.5 * 3600000).toISOString().slice(0, 10);
+        for (const id of ["routeChangeStart", "routeChangeEnd"]) {
+            const field = document.getElementById(id);
+            field.min = today;
+            if (!field.value || field.value < today) field.value = tomorrow;
+        }
+        loadRouteChanges();
+        await Promise.all([loadBusesDropdown(), loadRoutesDropdown()]);
+        const fill = (id, first, options) => {
+            const select = document.getElementById(id);
+            const before = select.value;
+            select.innerHTML = `<option value="">${first}</option>${options.join("")}`;
+            select.value = before;
+        };
+        fill("routeChangeBus", "Choose a bus", cachedBuses.filter(b => b.is_active !== false && b.route_id).map(b =>
+            `<option value="${Number(b.bus_id)}">Bus ${escapeHtml(b.bus_number)} (${escapeHtml(b.route_name || "")})</option>`));
+        fill("routeChangeRoute", "Choose a route", cachedRoutes.map(r =>
+            `<option value="${Number(r.route_id)}">${escapeHtml(r.name)} (${Number(r.stops_count)} stops)</option>`));
+    }
+
+    function routeChangeCard(change) {
+        const open = change.status === "scheduled" || change.status === "active";
+        const label = { scheduled: "Planned", active: "Running", ended: "Ended", cancelled: "Cancelled" }[change.status] || change.status;
+        const waiting = change.waiting || [];
+        return `
+            <div class="p-3.5 kx-card-sub">
+                <div class="flex items-center justify-between gap-2">
+                    <span class="text-xs font-black text-slate-900">Bus ${escapeHtml(change.bus_number || "-")} → ${escapeHtml(change.route_name || "-")}</span>
+                    <span class="px-2 py-0.5 rounded text-[10px] font-bold ${open ? "bg-ok/10 text-ok" : "bg-slate-200 text-slate-600"}">${escapeHtml(label)}</span>
+                </div>
+                <p class="text-xs text-slate-600 mt-1">${escapeHtml(change.start_date)} to ${escapeHtml(change.end_date)}${change.note ? ` · ${escapeHtml(change.note)}` : ""}</p>
+                ${open ? `<p class="text-xs text-slate-600 mt-1">${Number(change.students)} students · ${Number(change.chosen)} chose a stop · ${waiting.length} still to choose</p>` : ""}
+                ${waiting.length ? `<details class="mt-1 text-xs text-slate-600"><summary class="font-semibold cursor-pointer">Who has not chosen?</summary><ul class="mt-1 space-y-1">${waiting.map(s =>
+                    `<li>${escapeHtml(s.name || "Student")} (${escapeHtml(s.roll_number || "-")})${s.phone ? ` · ${escapeHtml(s.phone)}` : ""}</li>`).join("")}</ul></details>` : ""}
+                ${open ? `<button type="button" onclick="window.KambusAdmin.cancelRouteChange(${Number(change.id)})" class="mt-2 px-3 py-2 bg-white text-danger border border-danger/20 hover:bg-danger/10 rounded text-xs font-bold">Cancel</button>` : ""}
+            </div>`;
+    }
+
+    async function loadRouteChanges() {
+        const container = document.getElementById("routeChangeList");
+        if (!container) return;
+        try {
+            const data = await loadList(container, "/admin/route-changes", `<p class="text-xs text-slate-400">Loading…</p>`, loadRouteChanges);
+            container.innerHTML = (data.route_changes || []).map(routeChangeCard).join("") || `<p class="text-xs text-slate-400">None yet.</p>`;
+        } catch (error) {
+            container.innerHTML = `<p class="text-xs text-red-500">${escapeHtml(error.message)}</p>`;
+        }
+    }
+
+    async function submitRouteChange(event) {
+        event.preventDefault();
+        const form = event.target;
+        const button = form.querySelector("button[type=submit]");
+        const values = Object.fromEntries(new FormData(form));
+        if (values.end_date < values.start_date) {
+            showToast("error", "Check the dates", "The last day must be on or after the first day.");
+            return;
+        }
+        button.disabled = true;
+        try {
+            const res = await apiRequest("/admin/route-changes", {
+                method: "POST",
+                body: JSON.stringify({ ...values, bus_id: Number(values.bus_id), route_id: Number(values.route_id) })
+            });
+            showToast("success", "Temporary route saved", res.message);
+            form.reset();
+            openRouteChangeModal();
+        } catch (error) {
+            showToast("error", "Couldn’t save", error.message);
+        } finally {
+            button.disabled = false;
+        }
+    }
+
+    async function cancelRouteChange(changeId) {
+        if (!await confirm("Cancel this temporary route? The bus goes back to its usual route and everyone is told.")) return;
+        try {
+            const res = await apiRequest(`/admin/route-changes/${changeId}/cancel`, { method: "POST" });
+            showToast("success", "Temporary route cancelled", res.message);
+        } catch (error) {
+            showToast("error", "Couldn’t cancel", error.message);
+        }
+        openRouteChangeModal();
     }
 
     async function cancelAdminBusChange(changeId) {
@@ -3411,40 +5382,106 @@
     async function loadAlerts() {
         const container = document.getElementById("alertsList");
         if (!container) return;
-        container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">Loading alerts...</div>`;
 
         try {
-            const data = await apiRequest("/admin/alerts");
+            const data = await loadList(container, "/admin/alerts", `<div class="p-8 text-center text-xs text-slate-400">Loading alerts...</div>`, loadAlerts);
             const alerts = data.alerts || [];
 
             if (alerts.length === 0) {
-                container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">No operational alerts logged.</div>`;
+                container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">No alerts</div>`;
                 return;
             }
 
-            container.innerHTML = alerts.map(a => `
-                <div class="p-4 border rounded ${a.type === 'emergency_sos' ? 'bg-danger/10 border-danger/20' : (a.type === 'detour_alert' ? 'bg-warn/10 border-warn/20' : 'bg-white border-slate-200')} shadow-sm flex items-start justify-between gap-3">
-                    <div class="min-w-0">
+            container.innerHTML = alerts.map(a => {
+                const isBreakdown = a.type === "bus_breakdown";
+                const isStudentSos = a.type === "sos_alert";
+                const isSpeeding = a.type === "overspeed_alert";
+                const isSos = a.type === "emergency_sos" || isStudentSos;
+                const isExpired = a.type === "documents_expired";
+                const isDetour = a.type === "detour_alert" || a.type === "delay_alert" || isSpeeding || isExpired;
+                const cardStyle = isBreakdown
+                    ? "bg-danger/10 border-danger/40 ring-1 ring-danger/20"
+                    : (isSos ? "bg-danger/10 border-danger/30" : (isDetour ? "bg-warn/10 border-warn/30" : ""));
+                const iconSvg = (isBreakdown || isSos)
+                    ? '<svg class="w-4 h-4 text-danger shrink-0" aria-hidden="true"><use href="icons.svg#icon-alert"/></svg>'
+                    : (isDetour ? '<svg class="w-4 h-4 text-warn shrink-0" aria-hidden="true"><use href="icons.svg#icon-route"/></svg>' : '<svg class="w-4 h-4 text-navy shrink-0" aria-hidden="true"><use href="icons.svg#icon-bell"/></svg>');
+
+                return `
+                <div class="kx-card p-4 ${cardStyle} shadow-xs flex items-start justify-between gap-3">
+                    <div class="min-w-0 flex-1">
                         <div class="flex items-center gap-2">
-                            <span class="flex items-center justify-center w-5 h-5">${a.type === "emergency_sos" ? '<svg class="w-4 h-4 text-danger shrink-0" aria-hidden="true"><use href="icons.svg#icon-alert"/></svg>' : (a.type === "detour_alert" ? '<svg class="w-4 h-4 text-warn shrink-0" aria-hidden="true"><use href="icons.svg#icon-route"/></svg>' : '<svg class="w-4 h-4 text-navy shrink-0" aria-hidden="true"><use href="icons.svg#icon-bell"/></svg>')}</span>
-                            <h4 class="text-xs font-black ${a.type === 'emergency_sos' ? 'text-danger' : 'text-slate-900'}">${escapeHtml(a.title)}</h4>
+                            <span class="flex items-center justify-center w-5 h-5">${iconSvg}</span>
+                            <h4 class="text-xs font-black ${isBreakdown || isSos ? 'text-danger' : 'text-slate-900'}">${escapeHtml(a.title)}</h4>
+                            ${isBreakdown ? '<span class="px-1.5 py-0.5 rounded text-[10px] font-bold uppercase bg-danger text-white">Breakdown</span>' : ''}
                         </div>
-                        <p class="text-xs text-slate-700 mt-1">${escapeHtml(a.message)}</p>
-                        <div class="flex items-center gap-3 text-[11px] text-slate-500 mt-2">
+                        <p class="text-xs text-slate-700 mt-1">${escapeHtml(withBusWord(a.message))}</p>
+
+                        ${(isBreakdown || isStudentSos) && (a.latitude != null && a.longitude != null) ? `
+                            <div class="mt-2 text-xs">
+                                <a href="https://maps.google.com/?q=${a.latitude},${a.longitude}" target="_blank" rel="noopener noreferrer" class="inline-flex items-center gap-1 font-semibold text-danger hover:underline">
+                                    <span>Map: (${Number(a.latitude).toFixed(4)}, ${Number(a.longitude).toFixed(4)})</span>
+                                </a>
+                            </div>
+                        ` : ''}
+
+                        <div class="flex flex-wrap items-center gap-3 text-[11px] text-slate-500 mt-2">
                             ${a.bus_number ? `<span>Bus: <strong>${escapeHtml(a.bus_number)}</strong></span>` : ''}
                             ${a.driver_name ? `<span>Driver: <strong>${escapeHtml(a.driver_name)}</strong></span>` : ''}
-                            <span>Time: ${formatDateTime(a.created_at)}</span>
+                            ${isBreakdown && a.reassigned_count != null ? `<span class="px-1.5 py-0.5 rounded bg-emerald-50 text-emerald-700 font-semibold border border-emerald-200">Reassigned: ${a.reassigned_count}</span>` : ''}
+                            ${isBreakdown && a.shortfall_count ? `<span class="px-1.5 py-0.5 rounded bg-danger/10 text-danger font-semibold border border-danger/20">Shortfall: ${a.shortfall_count}</span>` : ''}
+                            <span>${formatDateTime(a.created_at)}</span>
                         </div>
                     </div>
-                    ${!a.is_read ? `
-                        <button onclick="window.KambusAdmin.acknowledgeAlert(${a.id})" class="px-3 py-1.5 bg-white text-slate-800 border border-slate-200 hover:bg-slate-50 rounded text-xs font-bold shadow-2xs shrink-0">
-                            Acknowledge
-                        </button>
-                    ` : '<span class="text-[11px] font-bold text-slate-400 shrink-0">Acknowledged</span>'}
+                    <div class="flex flex-col items-end gap-2 shrink-0">
+                        ${isBreakdown && a.incident_id && a.breakdown_status !== "resolved" ? `
+                            <button type="button" onclick="window.KambusAdmin.resolveBreakdownIncident(${idArg(a.incident_id)})" class="px-2.5 py-1.5 bg-emerald-600 text-white hover:bg-emerald-700 rounded text-xs font-bold shadow-xs flex items-center gap-1">
+                                <span>Mark Bus Back in Service</span>
+                            </button>
+                        ` : (isBreakdown && a.breakdown_status === "resolved" ? `
+                            <button type="button" onclick="window.KambusAdmin.resolveBreakdownIncident(${idArg(a.incident_id)}, true)" class="px-2.5 py-1.5 bg-white text-slate-800 border border-slate-200 hover:bg-slate-50 rounded text-xs font-bold shadow-2xs">
+                                Still under repair
+                            </button>
+                        ` : '')}
+                        ${isBreakdown && a.shortfall_count > 0 && a.bus_id ? `
+                            <button type="button" onclick="window.KambusAdmin.dispatchReplacementForBreakdown(${idArg(a.bus_id)})" class="px-2.5 py-1.5 bg-danger text-white hover:opacity-90 rounded text-xs font-bold shadow-xs flex items-center gap-1">
+                                <span>Dispatch Replacement</span>
+                            </button>
+                        ` : ''}
+                        ${isStudentSos || isSpeeding ? `
+                            <button type="button" onclick="window.KambusAdmin.showSection('${isStudentSos ? "sos-alerts" : "speed-alerts"}')" class="px-2.5 py-1.5 ${isStudentSos ? "bg-danger" : "bg-navy"} text-white hover:opacity-90 rounded text-xs font-bold shadow-xs">
+                                ${isStudentSos ? "Open SOS" : "Open speed alerts"}
+                            </button>
+                        ` : ''}
+                        ${isExpired && a.bus_id ? `
+                            <button type="button" onclick="window.KambusAdmin.openBusModal(${idArg(a.bus_id)})" class="px-2.5 py-1.5 bg-navy text-white hover:opacity-90 rounded text-xs font-bold shadow-xs">Open bus</button>
+                        ` : ''}
+                        ${isSpeeding && a.trip_id ? replayButton(a.trip_id) : ''}
+                        ${!a.is_read ? `
+                            <button onclick="window.KambusAdmin.acknowledgeAlert(${idArg(a.id)})" class="px-3 py-1.5 bg-white text-slate-800 border border-slate-200 hover:bg-slate-50 rounded text-xs font-bold shadow-2xs">
+                                Acknowledge
+                            </button>
+                        ` : '<span class="text-[11px] font-bold text-slate-400">Acknowledged</span>'}
+                    </div>
                 </div>
-            `).join("");
+            `;
+            }).join("");
         } catch (error) {
             container.innerHTML = `<div class="p-4 text-xs text-red-500">Failed to load alerts: ${escapeHtml(error.message)}</div>`;
+        }
+    }
+
+    function dispatchReplacementForBreakdown(busId) {
+        openBusReplacement(busId);
+    }
+
+    async function resolveBreakdownIncident(incidentId, underRepair = false) {
+        try {
+            const res = await apiRequest(`/admin/bus-breakdown/${incidentId}/${underRepair ? "under-repair" : "resolve"}`, { method: "POST" });
+            showToast("success", underRepair ? "Under repair" : "Back in service", res.message);
+            loadAlerts();
+            loadDashboard();
+        } catch (error) {
+            showToast("error", "Couldn’t save", error.message);
         }
     }
 
@@ -3460,6 +5497,1483 @@
     }
 
     // =========================================================================
+    // 13B. SPEED ALERTS
+    // =========================================================================
+
+    async function loadSpeedAlerts() {
+        const container = document.getElementById("speedAlertsList");
+        if (!container) return;
+
+        const busFilter = document.getElementById("speedAlertBusFilter")?.value || "";
+        const statusFilter = document.getElementById("speedAlertStatusFilter")?.value || "";
+
+        let url = "/admin/speed-alerts?days=30";
+        if (busFilter) url += `&bus_id=${busFilter}`;
+        if (statusFilter) url += `&acknowledged=${statusFilter}`;
+
+        container.innerHTML = `<div class="p-8 text-center text-xs text-ink-muted">Loading...</div>`;
+
+        try {
+            const campusId = isPlatformSuperAdmin() ? getSelectedCampusId() : null;
+            const campusData = await apiRequest(`/admin/campus-location${campusId ? `?campus_id=${encodeURIComponent(campusId)}` : ""}`);
+            const el = (id, v) => { const e = document.getElementById(id); if (e) e.textContent = v; };
+            el("speedLimitDisplay", campusData.speed_limit_kmh || 30);
+            el("highwaySpeedLimitDisplay", campusData.highway_speed_limit_kmh || 80);
+            el("campusZoneRadiusDisplay", campusData.campus_zone_radius_m || 1000);
+            await fillPicker("speedAlertBusFilter", busOptions, "All buses");
+        } catch (_) {}
+
+        try {
+            const alerts = await apiRequest(url);
+
+            if (alerts.length === 0) {
+                container.innerHTML = `<div class="p-8 text-center text-xs text-ink-muted">No speed alerts in the last 30 days</div>`;
+                return;
+            }
+
+            container.innerHTML = alerts.map(a => {
+                const time = parseServerTime(a.created_at).toLocaleString("en-IN", {
+                    day: "numeric", month: "short", hour: "2-digit", minute: "2-digit", hour12: true
+                });
+                const badge = a.acknowledged
+                    ? `<span class="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 text-emerald-700 font-medium">Reviewed</span>`
+                    : `<span class="text-[10px] px-2 py-0.5 rounded-full bg-rose-100 text-rose-700 font-medium">New</span>`;
+                const ackBtn = a.acknowledged
+                    ? ""
+                    : `<button onclick="window.KambusAdmin.acknowledgeSpeedAlert(${a.id})" class="text-[10px] text-brand hover:underline font-medium">Mark reviewed</button>`;
+                const overPct = Math.round(((a.peak_speed_kmh - a.threshold_kmh) / a.threshold_kmh) * 100);
+                const zoneBadge = a.zone === "campus"
+                    ? `<span class="text-[10px] px-1.5 py-0.5 rounded bg-rose-50 text-rose-600 font-medium">Near campus</span>`
+                    : `<span class="text-[10px] px-1.5 py-0.5 rounded bg-amber-50 text-amber-700 font-medium">On road</span>`;
+                return `
+                <div class="kx-card p-4 ${a.acknowledged ? 'opacity-70' : 'border-l-4 border-rose-500'}">
+                    <div class="flex items-start justify-between gap-3">
+                        <div class="space-y-1 min-w-0">
+                            <div class="flex items-center gap-2 flex-wrap">
+                                <span class="text-sm font-bold text-rose-600">${Math.round(a.peak_speed_kmh)} km/h</span>
+                                <span class="text-xs text-ink-muted">(limit ${a.threshold_kmh} km/h, +${overPct}%)</span>
+                                ${zoneBadge} ${badge}
+                            </div>
+                            <p class="text-xs text-navy font-medium">Bus ${escapeHtml(a.bus_number || a.bus_id)} &middot; ${escapeHtml(a.driver_name || "Unknown driver")}</p>
+                            <p class="text-[10px] text-ink-muted">${time}</p>
+                        </div>
+                        <div class="shrink-0 flex flex-col items-end gap-2">${a.trip_id ? replayButton(a.trip_id) : ""}${ackBtn}</div>
+                    </div>
+                </div>`;
+            }).join("");
+
+        } catch (err) {
+            container.innerHTML = `<div class="p-8 text-center text-xs text-rose-600">${escapeHtml(err.message)}</div>`;
+        }
+    }
+
+    async function acknowledgeSpeedAlert(alertId) {
+        try {
+            await apiRequest(`/admin/speed-alerts/${alertId}/acknowledge`, { method: "PUT" });
+            showToast("success", "Speed alert reviewed", "");
+            loadSpeedAlerts();
+        } catch (err) {
+            showToast("error", "Couldn’t update", err.message);
+        }
+    }
+
+    function showSetSpeedLimitModal() {
+        const modal = document.getElementById("setSpeedLimitModal");
+        document.getElementById("speedLimitInput").value = parseInt(document.getElementById("speedLimitDisplay")?.textContent) || 30;
+        document.getElementById("highwaySpeedLimitInput").value = parseInt(document.getElementById("highwaySpeedLimitDisplay")?.textContent) || 80;
+        document.getElementById("campusZoneRadiusInput").value = parseInt(document.getElementById("campusZoneRadiusDisplay")?.textContent) || 1000;
+        modal.classList.remove("hidden");
+    }
+
+    async function saveSpeedLimit() {
+        const campus = parseInt(document.getElementById("speedLimitInput").value);
+        const highway = parseInt(document.getElementById("highwaySpeedLimitInput").value);
+        const radius = parseInt(document.getElementById("campusZoneRadiusInput").value);
+
+        const params = new URLSearchParams();
+        if (campus) params.set("speed_limit_kmh", campus);
+        if (highway) params.set("highway_speed_limit_kmh", highway);
+        if (radius) params.set("campus_zone_radius_m", radius);
+
+        if (!params.toString()) {
+            showToast("error", "Nothing to save", "Enter at least one value.");
+            return;
+        }
+        try {
+            const res = await apiRequest(`/admin/speed-limit?${params}`, { method: "PUT" });
+            document.getElementById("setSpeedLimitModal").classList.add("hidden");
+            showToast("success", "Speed limits saved", res.message);
+            loadSpeedAlerts();
+        } catch (err) {
+            showToast("error", "Couldn’t save", err.message);
+        }
+    }
+
+    // =========================================================================
+    // 9b. ANALYTICS DASHBOARD
+    // =========================================================================
+
+    async function loadAnalytics() {
+        const days = document.getElementById("analyticsPeriod")?.value || 30;
+        try {
+            const data = await apiRequest(`/admin/analytics/dashboard?days=${days}`);
+            const s = data.summary;
+
+            document.getElementById("statTotalTrips").textContent = s.total_trips;
+            document.getElementById("statAvgDuration").textContent = s.avg_duration_minutes > 0 ? `${s.avg_duration_minutes}m` : "-";
+            document.getElementById("statOverspeed").textContent = s.total_overspeed_incidents;
+            document.getElementById("statActiveBuses").textContent = s.active_buses;
+
+            // Trips per day bar chart
+            const tripsEl = document.getElementById("tripsChart");
+            if (tripsEl && data.trips_per_day.length) {
+                const maxTrips = Math.max(...data.trips_per_day.map(d => d.trips), 1);
+                tripsEl.innerHTML = data.trips_per_day.map(d => {
+                    const pct = Math.max((d.trips / maxTrips) * 100, 4);
+                    const label = d.date.slice(5);
+                    return `<div class="flex flex-col items-center flex-1 min-w-[24px]">
+                        <span class="text-[9px] text-ink-muted mb-1">${d.trips}</span>
+                        <div class="w-full rounded-t" style="height:${pct}%;min-height:4px;background:var(--brand,#4f46e5)"></div>
+                        <span class="text-[8px] text-ink-muted mt-1 truncate w-full text-center">${label}</span>
+                    </div>`;
+                }).join("");
+            } else if (tripsEl) {
+                tripsEl.innerHTML = `<p class="text-xs text-ink-muted w-full text-center py-8">No trip data for this period</p>`;
+            }
+
+            // Overspeed chart
+            const speedEl = document.getElementById("overspeedChart");
+            const zoneBadges = document.getElementById("overspeedZoneBadges");
+            if (zoneBadges) {
+                const zones = data.overspeed_by_zone || {};
+                zoneBadges.innerHTML = Object.entries(zones).map(([z, c]) => {
+                    const color = z === "campus" ? "bg-rose-50 text-rose-600" : "bg-amber-50 text-amber-700";
+                    const label = z === "campus" ? "Near campus" : z === "highway" ? "On road" : z;
+                    return `<span class="text-[10px] px-2 py-0.5 rounded font-medium ${color}">${label}: ${c}</span>`;
+                }).join("");
+            }
+            if (speedEl && data.overspeed_per_day.length) {
+                const maxInc = Math.max(...data.overspeed_per_day.map(d => d.incidents), 1);
+                speedEl.innerHTML = data.overspeed_per_day.map(d => {
+                    const pct = Math.max((d.incidents / maxInc) * 100, 4);
+                    const label = d.date.slice(5);
+                    return `<div class="flex flex-col items-center flex-1 min-w-[24px]">
+                        <span class="text-[9px] text-ink-muted mb-1">${d.incidents}</span>
+                        <div class="w-full rounded-t bg-rose-500" style="height:${pct}%;min-height:4px"></div>
+                        <span class="text-[8px] text-ink-muted mt-1 truncate w-full text-center">${label}</span>
+                    </div>`;
+                }).join("");
+            } else if (speedEl) {
+                speedEl.innerHTML = `<p class="text-xs text-ink-muted w-full text-center py-8">No overspeed incidents</p>`;
+            }
+
+            // Bus utilization list
+            const busEl = document.getElementById("busUtilizationList");
+            if (busEl && data.bus_utilization.length) {
+                const maxBus = Math.max(...data.bus_utilization.map(b => b.trips), 1);
+                busEl.innerHTML = data.bus_utilization.map(b => {
+                    const pct = Math.round((b.trips / maxBus) * 100);
+                    return `<div class="flex items-center gap-3">
+                        <span class="text-xs font-medium text-navy w-20 shrink-0">${escapeHtml(b.bus)}</span>
+                        <div class="flex-1 bg-slate-100 dark:bg-slate-800 rounded-full h-4 overflow-hidden">
+                            <div class="h-full rounded-full" style="width:${pct}%;background:var(--brand,#4f46e5)"></div>
+                        </div>
+                        <span class="text-xs text-ink-muted w-12 text-right">${b.trips} trips</span>
+                    </div>`;
+                }).join("");
+            } else if (busEl) {
+                busEl.innerHTML = `<p class="text-xs text-ink-muted text-center py-4">No bus data</p>`;
+            }
+        } catch (err) {
+            showToast("error", "Couldn’t load analytics", err.message);
+        }
+    }
+
+    // =========================================================================
+    // 9c. SOS ALERTS
+    // =========================================================================
+
+    async function loadSOSAlerts() {
+        const status = document.getElementById("sosStatusFilter")?.value || "active";
+        const container = document.getElementById("sosAlertsList");
+        if (!container) return;
+        try {
+            const alerts = await apiRequest(`/admin/sos-alerts?status=${status}`);
+            if (!alerts.length) {
+                container.innerHTML = `<div class="kx-card p-6 text-center"><p class="text-sm text-ink-muted">No ${status === "all" ? "" : status + " "}SOS alerts</p></div>`;
+                return;
+            }
+            container.innerHTML = alerts.map(a => {
+                const time = a.created_at ? parseServerTime(a.created_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "";
+                const isActive = a.status === "active";
+                const statusBadge = isActive
+                    ? `<span class="px-2 py-0.5 rounded text-[10px] font-semibold bg-red-100 text-red-700 animate-pulse">ACTIVE</span>`
+                    : `<span class="px-2 py-0.5 rounded text-[10px] font-medium bg-green-100 text-green-700">Resolved</span>`;
+                const resolveBtn = isActive
+                    ? `<button onclick="window.KambusAdmin.resolveSOSAlert(${a.id})" class="kx-btn text-xs py-1 px-3 bg-green-600 text-white hover:bg-green-700 rounded">Resolve</button>`
+                    : "";
+                const locLink = (a.latitude && a.longitude)
+                    ? `<a href="https://maps.google.com/?q=${a.latitude},${a.longitude}" target="_blank" rel="noopener" class="text-xs text-blue-500 underline">View Location</a>`
+                    : "";
+                return `<div class="kx-card p-4 ${isActive ? "border-l-4 border-red-500" : ""}">
+                    <div class="flex items-start justify-between gap-3">
+                        <div class="flex-1 min-w-0">
+                            <div class="flex items-center gap-2 mb-1">
+                                ${statusBadge}
+                                <span class="font-semibold text-sm text-navy">${escapeHtml(a.student_name)}</span>
+                                ${a.bus_number ? `<span class="text-xs text-ink-muted">Bus ${escapeHtml(a.bus_number)}</span>` : ""}
+                            </div>
+                            ${a.message ? `<p class="text-sm text-ink mb-1">${escapeHtml(a.message)}</p>` : ""}
+                            <div class="flex flex-wrap items-center gap-3 text-xs text-ink-muted">
+                                <span>${time}</span>
+                                ${locLink}
+                                ${a.resolution_note ? `<span class="text-green-600">Note: ${escapeHtml(a.resolution_note)}</span>` : ""}
+                            </div>
+                        </div>
+                        <div class="shrink-0 flex flex-col items-end gap-2">${resolveBtn}${a.trip_id ? replayButton(a.trip_id) : ""}</div>
+                    </div>
+                </div>`;
+            }).join("");
+        } catch (err) {
+            showLoadError(container, err);
+        }
+    }
+
+    async function resolveSOSAlert(alertId) {
+        const note = await prompt("Resolution note (optional):");
+        if (note === null) return;
+        try {
+            await apiRequest(`/admin/sos-alerts/${alertId}/resolve`, { method: "PUT", body: { note: note || "" } });
+            showToast("success", "SOS alert resolved", "");
+            loadSOSAlerts();
+        } catch (err) {
+            showToast("error", "Couldn’t resolve", err.message);
+        }
+    }
+
+    // =========================================================================
+    // 9d. TRIP REPLAY
+    // =========================================================================
+
+    let replayTripsReady = null;
+
+    const replayButton = tripId =>
+        `<button type="button" onclick="window.KambusAdmin.openTripReplay(${idArg(tripId)})" class="px-2.5 py-1.5 bg-white text-navy border border-line hover:bg-slate-50 rounded text-xs font-bold">Replay trip</button>`;
+
+    /** Straight to one trip, also one that is too old for the list. */
+    async function openTripReplay(tripId) {
+        showSection("trip-replay");
+        await replayTripsReady;
+        const select = document.getElementById("replayTripId");
+        if (activeSection !== "trip-replay" || !select) return;
+        if (![...select.options].some(option => option.value === String(tripId))) select.add(new Option(`Trip #${tripId}`, tripId));
+        select.value = String(tripId);
+        await loadTripReplay();
+    }
+
+    async function loadReplayTrips() {
+        try {
+            await fillPicker("replayTripId", async () => (await apiRequest("/admin/trip-replay?days=30")).map(t => ({
+                value: t.trip_id,
+                label: [parseServerTime(t.started_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }),
+                    t.bus_number && `Bus ${t.bus_number}`, t.trip_type, t.driver_name].filter(Boolean).join(", "),
+            })), "Choose a trip from the last 30 days");
+        } catch (err) { showToast("error", "Couldn’t load trips", err.message); }
+    }
+
+    async function loadTripReplay() {
+        const tripId = document.getElementById("replayTripId")?.value;
+        if (!tripId) { showToast("warning", "Choose a trip", "Pick a trip from the list first."); return; }
+        ["replayStops", "replayPath", "replaySpeedChart"].forEach(id => document.getElementById(id)?.classList.add("hidden"));
+        try {
+            const data = await apiRequest(`/admin/trip-replay/${tripId}`);
+
+            const info = document.getElementById("replayInfo");
+            info?.classList.remove("hidden");
+            document.getElementById("replayBus").textContent = data.bus_number || "-";
+            document.getElementById("replayDriver").textContent = data.driver_name || "-";
+            document.getElementById("replayRoute").textContent = data.route_name || "-";
+            document.getElementById("replayPoints").textContent = data.total_points;
+            document.getElementById("replayStatus").textContent = data.status;
+            document.getElementById("replayStarted").textContent = data.started_at ? `Started: ${parseServerTime(data.started_at).toLocaleString()}` : "";
+            document.getElementById("replayEnded").textContent = data.ended_at ? `Ended: ${parseServerTime(data.ended_at).toLocaleString()}` : "";
+
+            const stopsEl = document.getElementById("replayStops");
+            const stopsList = document.getElementById("replayStopsList");
+            if (data.stops.length && stopsEl && stopsList) {
+                stopsEl.classList.remove("hidden");
+                stopsList.innerHTML = data.stops.map((s, i) => {
+                    return `<span class="inline-flex items-center gap-1 px-2 py-1 rounded bg-blue-50 dark:bg-blue-900/30 text-xs text-blue-700 dark:text-blue-300">
+                        <span class="font-semibold">${i + 1}.</span> ${escapeHtml(s.name)}
+                    </span>`;
+                }).join("");
+            }
+
+            const pathEl = document.getElementById("replayPath");
+            const pathList = document.getElementById("replayPathList");
+            if (data.points.length && pathEl && pathList) {
+                pathEl.classList.remove("hidden");
+                pathList.innerHTML = data.points.map((p, i) => {
+                    const t = p.timestamp ? parseServerTime(p.timestamp).toLocaleTimeString() : "";
+                    const spd = p.speed != null ? `${Math.round(p.speed)} km/h` : "";
+                    const color = p.speed > 60 ? "text-rose-600" : p.speed > 40 ? "text-amber-600" : "text-green-600";
+                    return `<div class="flex items-center gap-3 text-xs py-1 border-b border-slate-100 dark:border-slate-800">
+                        <span class="text-ink-muted w-8 text-right">${i + 1}</span>
+                        <span class="text-ink-muted w-16">${t}</span>
+                        <span class="font-mono text-ink flex-1">${p.latitude.toFixed(5)}, ${p.longitude.toFixed(5)}</span>
+                        <span class="font-semibold ${color} w-16 text-right">${spd}</span>
+                    </div>`;
+                }).join("");
+            }
+
+            const speedChart = document.getElementById("replaySpeedChart");
+            const speedBars = document.getElementById("replaySpeedBars");
+            if (data.points.length && speedChart && speedBars) {
+                speedChart.classList.remove("hidden");
+                const maxSpeed = Math.max(...data.points.map(p => p.speed || 0), 1);
+                speedBars.innerHTML = data.points.map(p => {
+                    const spd = p.speed || 0;
+                    const pct = Math.max((spd / maxSpeed) * 100, 2);
+                    const color = spd > 60 ? "bg-rose-500" : spd > 40 ? "bg-amber-400" : "bg-green-500";
+                    const t = p.timestamp ? parseServerTime(p.timestamp).toLocaleTimeString([], {hour:"2-digit",minute:"2-digit"}) : "";
+                    return `<div class="flex flex-col items-center flex-1 min-w-[8px]" title="${Math.round(spd)} km/h at ${t}">
+                        <div class="w-full rounded-t ${color}" style="height:${pct}%;min-height:2px"></div>
+                    </div>`;
+                }).join("");
+            }
+        } catch (err) {
+            showToast("error", "Couldn’t load the trip", err.message);
+            document.getElementById("replayInfo")?.classList.add("hidden");
+            document.getElementById("replayStops")?.classList.add("hidden");
+            document.getElementById("replayPath")?.classList.add("hidden");
+            document.getElementById("replaySpeedChart")?.classList.add("hidden");
+        }
+    }
+
+    // =========================================================================
+    // 9e. SHORT FORMS (fees, documents, challans)
+    // =========================================================================
+    // fields: [{ name, label, type, value, options, required, search, hint }]
+    // onSubmit gets the typed values; an error it throws is shown in the form,
+    // which stays open so nothing has to be typed again.
+
+    function openQuickForm({ title, fields, submitLabel = "Save", onSubmit }) {
+        const modal = document.getElementById("quickFormModal");
+        const form = document.getElementById("quickForm");
+        const errorBox = document.getElementById("quickFormError");
+        const submit = document.getElementById("quickFormSubmit");
+        document.getElementById("quickFormTitle").textContent = title;
+        submit.textContent = submitLabel;
+        submit.disabled = false;
+        errorBox.classList.add("hidden");
+
+        const inputClass = "w-full p-2.5 border border-line rounded text-navy";
+        const optionsHtml = (field, options) =>
+            (field.required && field.value ? "" : `<option value="">${escapeHtml(field.placeholder || (field.required ? "Choose…" : "None"))}</option>`) +
+            options.map(o => `<option value="${escapeHtml(o.value)}"${String(o.value) === String(field.value ?? "") ? " selected" : ""}>${escapeHtml(o.label)}</option>`).join("");
+
+        document.getElementById("quickFormFields").innerHTML = fields.map(field => {
+            const id = `quickField_${field.name}`;
+            const required = field.required ? " required" : "";
+            let control;
+            if (field.type === "select") {
+                control = (field.search ? `<input type="search" id="${id}_search" class="${inputClass} mb-1" placeholder="${escapeHtml(field.search)}" aria-label="${escapeHtml(field.search)}">` : "") +
+                    `<select id="${id}" name="${field.name}" class="${inputClass}"${required}>${optionsHtml(field, field.options)}</select>`;
+            } else {
+                const number = field.type === "number" ? ` inputmode="decimal" min="0.01" step="0.01"${field.max ? ` max="${escapeHtml(field.max)}"` : ""}` : "";
+                control = `<input id="${id}" name="${field.name}" type="${field.type || "text"}"${number} maxlength="${field.maxlength || 100}" value="${escapeHtml(field.value ?? "")}" class="${inputClass}"${required}>`;
+            }
+            return `<div>
+                <label class="block font-semibold text-navy mb-1" for="${id}">${escapeHtml(field.label)}${field.required ? "" : " (optional)"}</label>
+                ${control}
+                ${field.hint ? `<p class="text-[10px] text-ink-muted mt-1">${escapeHtml(field.hint)}</p>` : ""}
+            </div>`;
+        }).join("");
+
+        fields.filter(field => field.search).forEach(field => {
+            const select = document.getElementById(`quickField_${field.name}`);
+            document.getElementById(`quickField_${field.name}_search`).oninput = event => {
+                const words = event.target.value.trim().toLowerCase();
+                const matches = field.options.filter(o => o.label.toLowerCase().includes(words));
+                select.innerHTML = optionsHtml({ ...field, value: matches.length === 1 ? matches[0].value : select.value }, matches);
+            };
+        });
+
+        form.onsubmit = async event => {
+            event.preventDefault();
+            if (submit.disabled) return;
+            submit.disabled = true;
+            errorBox.classList.add("hidden");
+            const values = Object.fromEntries(new FormData(form));
+            Object.keys(values).forEach(key => { values[key] = values[key].trim() || null; });
+            try {
+                await onSubmit(values);
+                closeQuickForm();
+            } catch (error) {
+                errorBox.textContent = error.message || "Something went wrong. Please try again.";
+                errorBox.classList.remove("hidden");
+            } finally {
+                submit.disabled = false;
+            }
+        };
+        modal.classList.remove("hidden");
+        lockScroll();
+    }
+
+    function closeQuickForm() {
+        document.getElementById("quickFormModal")?.classList.add("hidden");
+        unlockScroll();
+    }
+
+    const emptyLine = text => `<p class="text-sm text-ink-muted text-center py-6">${escapeHtml(text)}</p>`;
+    const rupees = amount => "₹" + Number(amount || 0).toLocaleString("en-IN");
+
+    // The list says why it is empty: a toast alone disappears.
+    function showLoadError(container, error) {
+        if (container) container.innerHTML = `<p class="text-sm text-rose-600 text-center py-6">${escapeHtml(error.message)}</p>`;
+    }
+
+    async function busOptions() {
+        const data = await cachedGet("/admin/buses");
+        return (data.buses || []).map(b => ({ value: b.bus_id, label: `Bus ${b.bus_number}${b.route_name ? ` (${b.route_name})` : ""}` }));
+    }
+
+    async function driverOptions() {
+        const data = await cachedGet("/admin/drivers");
+        return (data.drivers || []).map(d => ({ value: d.driver_id, label: `${d.name || "Driver"} (${d.driver_code})` }));
+    }
+
+    // Fills a picker on the page and keeps what was chosen.
+    async function fillPicker(id, loadOptions, placeholder) {
+        const select = document.getElementById(id);
+        if (!select) return;
+        const options = await loadOptions();
+        const chosen = select.value;
+        select.innerHTML = `<option value="">${escapeHtml(placeholder)}</option>` +
+            options.map(o => `<option value="${escapeHtml(o.value)}">${escapeHtml(o.label)}</option>`).join("");
+        if (options.some(o => String(o.value) === chosen)) select.value = chosen;
+    }
+
+    // =========================================================================
+    // 9f. BUS FEE MANAGEMENT
+    // =========================================================================
+
+    let feePlans = [];
+    const feesById = new Map();   // every fee on screen, for its buttons
+    let feesOfStudent = null;     // the student whose fees are open
+    let feeRecordsRequest = 0;
+
+    function showFeeTab(tab) {
+        document.querySelector('.fee-tab[data-ftab="online"]')?.classList.toggle("hidden", !isPlatformSuperAdmin());
+        document.querySelectorAll(".fee-panel").forEach(p => p.classList.add("hidden"));
+        document.querySelectorAll(".fee-tab").forEach(b => b.classList.remove("active", "kx-btn-primary"));
+        const panelMap = { summary: "feeSummary", plans: "feePlans", records: "feeRecords", online: "feeOnline" };
+        document.getElementById(panelMap[tab])?.classList.remove("hidden");
+        document.querySelector(`.fee-tab[data-ftab="${tab}"]`)?.classList.add("active", "kx-btn-primary");
+        if (tab === "summary") loadFeeSummary();
+        if (tab === "plans") loadFeePlans();
+        if (tab === "records") loadFeeRecords();
+        if (tab === "online") loadOnlinePayments();
+    }
+
+    function reloadFees() {
+        const open = document.querySelector(".fee-tab.active")?.dataset.ftab || "summary";
+        // The other tabs belong to one college; without one chosen, the KAMBUS team starts here.
+        showFeeTab(isPlatformSuperAdmin() && !getSelectedCampusId() ? "online" : open);
+    }
+
+    // After a change: whatever shows fees now.
+    function refreshFees() {
+        if (!document.getElementById("studentFeesModal")?.classList.contains("hidden")) loadStudentFees();
+        if (activeSection === "fees") reloadFees();
+    }
+
+    async function loadFeeSummary() {
+        try {
+            const d = await apiRequest("/admin/fee-summary");
+            document.getElementById("feeTotalRecords").textContent = d.total_records;
+            document.getElementById("feePaidCount").textContent = d.paid;
+            document.getElementById("feePendingCount").textContent = d.pending + (d.partial || 0);
+            document.getElementById("feeOverdueCount").textContent = d.overdue;
+            document.getElementById("feeExpected").textContent = rupees(d.total_expected);
+            document.getElementById("feeCollected").textContent = rupees(d.total_collected);
+            document.getElementById("feeOutstanding").textContent = rupees(d.total_outstanding);
+            const without = d.students_without_fee || 0;
+            document.getElementById("feeWithoutRow").classList.toggle("hidden", !without);
+            document.getElementById("feeWithoutText").textContent = `${without} student${without === 1 ? " has" : "s have"} no fee yet`;
+        } catch (err) { showToast("error", "Couldn’t load fees", err.message); }
+    }
+
+    async function loadFeePlans() {
+        const el = document.getElementById("feePlansList");
+        try {
+            feePlans = await apiRequest("/admin/fee-plans");
+            if (!feePlans.length) { el.innerHTML = emptyLine("No fee plans yet. Tap “New Plan” to add one."); return; }
+            el.innerHTML = feePlans.map(p => `<div class="kx-card p-3 flex justify-between items-center gap-3">
+                <div class="min-w-0">
+                    <span class="text-sm font-semibold">${escapeHtml(p.name)}</span>
+                    <span class="text-xs text-ink-muted ml-2">${escapeHtml(p.period)}</span>
+                    ${p.description ? `<p class="text-[10px] text-ink-muted">${escapeHtml(p.description)}</p>` : ""}
+                </div>
+                <div class="text-right shrink-0">
+                    <p class="text-sm font-bold text-teal-600">${rupees(p.amount)}</p>
+                    <span class="text-[10px] ${p.is_active ? 'text-emerald-600' : 'text-ink-muted'}">${p.is_active ? "Active" : "Inactive"}</span>
+                    <button onclick="window.KambusAdmin.editFeePlan(${idArg(p.id)})" class="text-xs kx-btn py-1 px-2 ml-2">Edit</button>
+                </div>
+            </div>`).join("");
+        } catch (err) { showLoadError(el, err); }
+    }
+
+    const FEE_PERIOD_OPTIONS = [["monthly", "Monthly"], ["quarterly", "Quarterly"], ["semester", "Semester"], ["annual", "Annual"]]
+        .map(([value, label]) => ({ value, label }));
+
+    function showAddFeePlan() {
+        openQuickForm({
+            title: "New fee plan",
+            fields: [
+                { name: "name", label: "Plan name", required: true, maxlength: 200, hint: "For example: Semester 1 Bus Fee" },
+                { name: "period", label: "Period", type: "select", options: FEE_PERIOD_OPTIONS, value: "semester", required: true },
+                { name: "amount", label: "Amount (₹)", type: "number", required: true },
+                { name: "description", label: "Description", maxlength: 500 },
+            ],
+            onSubmit: async v => {
+                await apiRequest("/admin/fee-plans", { method: "POST", body: { ...v, amount: Number(v.amount) } });
+                showToast("success", "Fee plan saved", v.name);
+                loadFeePlans();
+            },
+        });
+    }
+
+    function editFeePlan(planId) {
+        const plan = feePlans.find(p => p.id === planId);
+        if (!plan) return;
+        openQuickForm({
+            title: "Edit fee plan",
+            fields: [
+                { name: "name", label: "Plan name", required: true, value: plan.name, maxlength: 200 },
+                { name: "amount", label: "Amount (₹)", type: "number", required: true, value: plan.amount, hint: "Fees already assigned keep their amount." },
+                { name: "description", label: "Description", value: plan.description, maxlength: 500 },
+                { name: "is_active", label: "Status", type: "select", required: true, value: String(plan.is_active), options: [{ value: "true", label: "Active" }, { value: "false", label: "Inactive" }] },
+            ],
+            onSubmit: async v => {
+                await apiRequest(`/admin/fee-plans/${planId}`, {
+                    method: "PUT",
+                    body: { name: v.name, amount: Number(v.amount), description: v.description || "", is_active: v.is_active === "true" },
+                });
+                showToast("success", "Fee plan updated", v.name);
+                loadFeePlans();
+            },
+        });
+    }
+
+    const FEE_STATUS_STYLE = {
+        paid: ["border-emerald-500", "text-emerald-600"],
+        pending: ["border-amber-500", "text-amber-600"],
+        partial: ["border-blue-500", "text-blue-600"],
+        waived: ["border-slate-300", "text-ink-muted"],
+        overdue: ["border-rose-500", "text-rose-600"],
+    };
+
+    // Opens in the browser, where it can be printed or saved as PDF.
+    function receiptLink(p) {
+        const returned = p.refunded_amount > 0 ? ` · ${rupees(p.refunded_amount)} returned` : "";
+        return `<p class="text-[11px]"><a href="${escapeHtml(API_BASE + p.receipt_path)}" target="_blank" rel="noopener" class="text-teal-600 font-semibold underline">Receipt ${escapeHtml(p.office_receipt || p.receipt_number)}</a>
+            <span class="text-ink-muted">${rupees(p.amount)}${p.mode ? ` · ${escapeHtml(p.mode)}` : ""}${p.is_test ? " · TEST" : ""}${returned}</span></p>`;
+    }
+
+    // named: also show whose fee it is
+    function feeCard(f, named = true) {
+        feesById.set(f.id, f);
+        const [border, color] = FEE_STATUS_STYLE[f.is_overdue ? "overdue" : f.status] || FEE_STATUS_STYLE.waived;
+        const open = f.status !== "paid" && f.status !== "waived";
+        return `<div class="kx-card p-3 border-l-4 ${border}">
+            <div class="flex justify-between items-start gap-3">
+                <div class="min-w-0">
+                    ${named ? `<span class="text-sm font-semibold">${escapeHtml(f.student_name || "Student")}</span>
+                    ${f.roll_number ? `<span class="text-xs text-ink-muted ml-1">${escapeHtml(f.roll_number)}</span>` : ""}` : ""}
+                    ${f.plan_name ? `<p class="text-xs text-teal-600">${escapeHtml(f.plan_name)}</p>` : named ? "" : '<p class="text-xs text-teal-600">Bus fee</p>'}
+                    <p class="text-[11px] text-ink-muted">Due: ${escapeHtml(f.due_date || "-")} ${f.is_overdue ? '<span class="text-rose-600 font-bold">OVERDUE</span>' : ""}</p>
+                    ${f.payments?.length ? f.payments.map(receiptLink).join("") : f.receipt_number ? `<p class="text-[10px] text-ink-muted">Receipt: ${escapeHtml(f.receipt_number)}</p>` : ""}
+                    ${f.notes ? `<p class="text-[10px] text-ink-muted">${escapeHtml(f.notes)}</p>` : ""}
+                </div>
+                <div class="text-right shrink-0">
+                    <p class="text-sm font-bold">${rupees(f.amount)}</p>
+                    <span class="text-[10px] font-semibold uppercase ${color}">${escapeHtml(f.status)}</span>
+                    ${f.paid_amount > 0 ? `<p class="text-[10px] text-emerald-600">Paid: ${rupees(f.paid_amount)}</p>` : ""}
+                    <div class="flex gap-1 mt-1 justify-end">
+                        ${open ? `<button type="button" onclick="window.KambusAdmin.openFeePayment(${idArg(f.id)})" class="text-xs py-1 px-2 bg-emerald-600 text-white hover:bg-emerald-700 rounded">Pay</button>` : ""}
+                        ${f.status !== "waived" ? `<button type="button" onclick="window.KambusAdmin.editFee(${idArg(f.id)})" class="text-xs kx-btn py-1 px-2">Edit</button>` : ""}
+                        ${open ? `<button type="button" onclick="window.KambusAdmin.waiveFee(${idArg(f.id)})" class="text-xs kx-btn py-1 px-2 text-ink-muted">Waive</button>` : ""}
+                    </div>
+                </div>
+            </div>
+        </div>`;
+    }
+
+    function studentWithoutFeeCard(s) {
+        return `<div class="kx-card p-3 flex justify-between items-center gap-3">
+            <div class="min-w-0">
+                <span class="text-sm font-semibold">${escapeHtml(s.student_name || "Student")}</span>
+                <span class="text-xs text-ink-muted ml-1">${escapeHtml(s.roll_number)}</span>
+            </div>
+            <button type="button" onclick="window.KambusAdmin.assignFeeTo(${idArg(s.student_id)}, ${jsArg(s.student_name || "Student")}, ${jsArg(s.roll_number)})" class="text-xs py-1 px-2 bg-teal-600 text-white hover:bg-teal-700 rounded shrink-0">Assign fee</button>
+        </div>`;
+    }
+
+    async function loadFeeRecords() {
+        const el = document.getElementById("feeRecordsList");
+        const status = document.getElementById("feeStatusFilter")?.value || "all";
+        const search = (document.getElementById("feeStudentSearch")?.value || "").trim();
+        const noFee = status === "none";
+        const query = new URLSearchParams({ ...(noFee ? {} : { status }), ...(search ? { search } : {}) });
+        const request = ++feeRecordsRequest;
+        try {
+            const rows = await apiRequest(`${noFee ? "/admin/students-without-fee" : "/admin/student-fees"}?${query}`);
+            if (request !== feeRecordsRequest) return;  // a newer filter is on its way
+            el.innerHTML = rows.length ? rows.map(row => noFee ? studentWithoutFeeCard(row) : feeCard(row)).join("")
+                : emptyLine(noFee && !search ? "Every active student has a fee." : noFee ? "No students found." : "No fee records found.");
+        } catch (err) { if (request === feeRecordsRequest) showLoadError(el, err); }
+    }
+
+    function showStudentsWithoutFee() {
+        document.getElementById("feeStatusFilter").value = "none";
+        document.getElementById("feeStudentSearch").value = "";
+        showFeeTab("records");
+    }
+
+    // One student's fees, opened from the student list.
+    function openStudentFees(studentId, name, rollNumber) {
+        feesOfStudent = { id: studentId, name: name || "Student", roll: rollNumber || "" };
+        document.getElementById("editStudentModal")?.classList.add("hidden");
+        document.getElementById("studentFeesTitle").textContent = `Fees of ${feesOfStudent.name}`;
+        document.getElementById("studentFeesRoll").textContent = feesOfStudent.roll;
+        document.getElementById("studentFeesTotal").textContent = "";
+        document.getElementById("studentFeesList").innerHTML = emptyLine("Loading…");
+        document.getElementById("studentFeesModal").classList.remove("hidden");
+        lockScroll();
+        loadStudentFees();
+    }
+
+    async function loadStudentFees() {
+        const student = feesOfStudent;
+        const list = document.getElementById("studentFeesList");
+        try {
+            const fees = await apiRequest(`/admin/student-fees?student_id=${student.id}`);
+            if (student !== feesOfStudent) return;  // another student was opened meanwhile
+            const left = fees.filter(f => f.status !== "waived").reduce((sum, f) => sum + f.amount - (f.paid_amount || 0), 0);
+            document.getElementById("studentFeesTotal").textContent = fees.length ? (left > 0 ? `${rupees(left)} left to pay` : "Nothing left to pay") : "";
+            list.innerHTML = fees.length ? fees.map(f => feeCard(f, false)).join("") : emptyLine("No fee yet. Tap “Assign fee” to add one.");
+        } catch (err) { if (student === feesOfStudent) showLoadError(list, err); }
+    }
+
+    function closeStudentFees() {
+        document.getElementById("studentFeesModal")?.classList.add("hidden");
+        unlockScroll();
+    }
+
+    function openFeesFromEdit() {
+        const student = cachedStudents.find(s => String(s.student_id) === document.getElementById("editStudentId").value);
+        if (student) openStudentFees(student.student_id, student.name, student.roll_number);
+    }
+
+    async function activePlanOptions() {
+        feePlans = await apiRequest("/admin/fee-plans");
+        return feePlans.filter(p => p.is_active).map(p => ({ value: p.id, label: `${p.name} (${rupees(p.amount)})` }));
+    }
+
+    async function showAssignFee() {
+        try {
+            const data = await cachedGet("/admin/students?status=active");
+            await openAssignFee("Assign fee to a student", [
+                { name: "student_id", label: "Student", type: "select", required: true, search: "Search name or roll number",
+                  options: (data.students || []).filter(s => s.is_active !== false).map(s => ({ value: s.student_id, label: `${s.name || "Student"} (${s.roll_number})` })) },
+            ]);
+        } catch (err) { showToast("error", "Couldn’t open the form", err.message); }
+    }
+
+    async function assignFeeTo(studentId, name, rollNumber) {
+        try {
+            await openAssignFee(`Assign fee to ${name} (${rollNumber})`, [], studentId);
+        } catch (err) { showToast("error", "Couldn’t open the form", err.message); }
+    }
+
+    function assignFeeToOpenStudent() {
+        if (feesOfStudent) assignFeeTo(feesOfStudent.id, feesOfStudent.name, feesOfStudent.roll);
+    }
+
+    async function openAssignFee(title, studentFields, studentId = null) {
+        const plans = await activePlanOptions();
+        openQuickForm({
+            title,
+            submitLabel: "Assign fee",
+            fields: [
+                ...studentFields,
+                { name: "plan_id", label: "Fee plan", type: "select", options: plans, placeholder: "No plan, enter an amount" },
+                { name: "amount", label: "Amount (₹)", type: "number", hint: "Leave empty to use the plan’s amount." },
+                { name: "due_date", label: "Due date", type: "date", required: true },
+            ],
+            onSubmit: async v => {
+                if (!v.plan_id && !v.amount) throw new Error("Choose a fee plan or enter an amount.");
+                const body = { student_id: Number(studentId ?? v.student_id), due_date: v.due_date };
+                if (v.plan_id) body.plan_id = Number(v.plan_id);
+                if (v.amount) body.amount = Number(v.amount);
+                const fee = await apiRequest("/admin/student-fees", { method: "POST", body });
+                showToast("success", "Fee assigned", `${fee.student_name || "Student"}: ${rupees(fee.amount)}`);
+                refreshFees();
+            },
+        });
+    }
+
+    async function editFee(feeId) {
+        const fee = feesById.get(feeId);
+        if (!fee) return;
+        try {
+            const plans = await activePlanOptions();
+            if (fee.plan_id && !plans.some(p => p.value === fee.plan_id)) plans.push({ value: fee.plan_id, label: `${fee.plan_name} (inactive)` });
+            const paid = fee.paid_amount || 0;
+            openQuickForm({
+                title: `Edit fee of ${fee.student_name || "student"}`,
+                submitLabel: "Save changes",
+                fields: [
+                    { name: "plan_id", label: "Fee plan", type: "select", options: plans, value: fee.plan_id, placeholder: "No plan" },
+                    { name: "amount", label: "Amount (₹)", type: "number", required: true, value: fee.amount, hint: paid ? `${rupees(paid)} is already paid, so it can’t be lower.` : "" },
+                    { name: "due_date", label: "Due date", type: "date", required: true, value: fee.due_date },
+                    { name: "notes", label: "Notes", value: fee.notes, maxlength: 500 },
+                ],
+                onSubmit: async v => {
+                    await apiRequest(`/admin/student-fees/${feeId}`, {
+                        method: "PUT",
+                        body: { plan_id: v.plan_id ? Number(v.plan_id) : null, amount: Number(v.amount), due_date: v.due_date, notes: v.notes },
+                    });
+                    showToast("success", "Fee updated", `${fee.student_name || "Student"}: ${rupees(v.amount)}`);
+                    refreshFees();
+                },
+            });
+            // Another plan brings its own amount; it can still be typed over.
+            document.getElementById("quickField_plan_id").onchange = event => {
+                const plan = feePlans.find(p => String(p.id) === event.target.value);
+                if (plan) document.getElementById("quickField_amount").value = plan.amount;
+            };
+        } catch (err) { showToast("error", "Couldn’t open the form", err.message); }
+    }
+
+    async function showBulkAssignFee() {
+        try {
+            const plans = await activePlanOptions();
+            if (!plans.length) { showToast("warning", "No active fee plan", "Add a fee plan first, then assign it to everyone."); return; }
+            openQuickForm({
+                title: "Assign fee to all students",
+                submitLabel: "Assign to all",
+                fields: [
+                    { name: "plan_id", label: "Fee plan", type: "select", options: plans, required: true },
+                    { name: "due_date", label: "Due date", type: "date", required: true, hint: "Every active student gets this fee. Students who already have it for this date are skipped." },
+                ],
+                onSubmit: async v => {
+                    const d = await apiRequest("/admin/student-fees/bulk", { method: "POST", body: { plan_id: Number(v.plan_id), due_date: v.due_date } });
+                    showToast("success", "Fees assigned", `${d.created} new fee records for ${d.total_students} students.`);
+                    reloadFees();
+                },
+            });
+        } catch (err) { showToast("error", "Couldn’t open the form", err.message); }
+    }
+
+    // The payment window: choose the amount, show the QR code or take cash, receipt.
+    // `feePay` is the payment on the screen now; an answer about an older one is dropped.
+    let feePay = null;
+
+    const feeLeft = fee => Math.max(0, Math.round((fee.amount - (fee.paid_amount || 0)) * 100) / 100);
+
+    function drawFeePay(html) {
+        const { fee } = feePay;
+        document.getElementById("feePayTitle").textContent = `Bus fee of ${fee.student_name || "student"}`;
+        document.getElementById("feePayRoll").textContent = [fee.roll_number, fee.plan_name].filter(Boolean).join(" · ");
+        document.getElementById("feePayBody").innerHTML = html;
+    }
+
+    function feePayError(message) {
+        const box = document.getElementById("feePayError");
+        if (!box) return;
+        box.textContent = message || "";
+        box.classList.toggle("hidden", !message);
+    }
+
+    async function openFeePayment(feeId, isNew = false) {
+        const fee = feesById.get(feeId);
+        if (!fee) return;
+        const mine = feePay = { fee, step: "amount" };
+        drawFeePay(emptyLine("Loading…"));
+        document.getElementById("feePayModal").classList.remove("hidden");
+        lockScroll();
+        const settings = await apiRequest("/admin/payment-settings").catch(() => null);
+        if (feePay !== mine) return;
+        mine.settings = settings;
+        drawAmountStep(isNew);
+    }
+
+    function drawAmountStep(isNew = false) {
+        const { fee, settings } = feePay;
+        const left = feeLeft(fee);
+        const smallest = Math.min(left, settings?.min_part_amount || 1);
+        const online = Boolean(settings?.ready);
+        drawFeePay(`<form id="feePayForm" class="space-y-4">
+            ${isNew ? '<p class="text-xs font-semibold text-emerald-600">Student created. Now the bus fee:</p>' : ""}
+            <div class="space-y-2 text-sm">
+                <label class="flex items-center gap-2 p-3 border border-line rounded"><input type="radio" name="part" value="" checked><span class="flex-1 font-semibold text-navy">Full amount</span><span class="font-bold">${rupees(left)}</span></label>
+                <label class="flex items-center gap-2 p-3 border border-line rounded"><input type="radio" name="part" value="1"><span class="flex-1 font-semibold text-navy">Part of it</span>
+                    <input id="feePayAmount" type="number" inputmode="decimal" step="0.01" min="${smallest}" max="${left}" placeholder="Amount (₹)" aria-label="Part amount in rupees" disabled class="p-2 border border-line rounded text-navy w-32"></label>
+                ${online && smallest > 1 && smallest < left ? `<p class="text-[11px] text-ink-muted">Smallest part by QR code: ${rupees(smallest)}</p>` : ""}
+            </div>
+            <p id="feePayError" role="alert" class="hidden text-xs text-rose-600 font-semibold"></p>
+            ${online ? `<button type="submit" id="feePayShowQr" class="w-full py-3 bg-brand hover:bg-brandDark text-white font-semibold rounded shadow text-sm">Show QR code</button>`
+                : `<p class="text-xs text-ink-muted">${settings ? "KAMBUS has not switched on QR code payments for this college yet." : "Couldn’t check online payment. Cash still works."}</p>`}
+            <div class="flex gap-2 text-xs">
+                <button type="button" onclick="window.KambusAdmin.recordOpenFeePayment()" class="flex-1 py-2.5 bg-bg hover:bg-slate-200 text-navy font-semibold rounded">Cash or other</button>
+                <button type="button" onclick="window.KambusAdmin.closeFeePayment()" class="flex-1 py-2.5 bg-bg hover:bg-slate-200 text-navy font-semibold rounded">Pay later</button>
+            </div>
+        </form>`);
+        const form = document.getElementById("feePayForm");
+        const amount = document.getElementById("feePayAmount");
+        form.onchange = () => {
+            amount.disabled = !form.part.value;
+            amount.required = Boolean(form.part.value);
+            if (form.part.value && !amount.value) amount.focus();
+        };
+        form.onsubmit = event => { event.preventDefault(); if (online) showFeeQr(form.part.value ? Number(amount.value) : left); };
+    }
+
+    async function showFeeQr(amount) {
+        const mine = feePay;
+        const button = document.getElementById("feePayShowQr");
+        if (button.disabled) return;
+        button.disabled = true;
+        button.textContent = "Making the QR code…";
+        feePayError("");
+        let payment;
+        try {
+            payment = await apiRequest(`/admin/student-fees/${mine.fee.id}/qr`, { method: "POST", body: { amount } });
+        } catch (err) {
+            if (feePay !== mine) return;
+            button.disabled = false;
+            button.textContent = "Show QR code";
+            feePayError(err.message);
+            return;
+        }
+        if (feePay !== mine) {  // the window was closed meanwhile: nobody sees this code
+            apiRequest(`/admin/fee-payments/${payment.id}/cancel`, { method: "POST" }).catch(() => {});
+            return;
+        }
+        mine.step = "qr";
+        mine.payment = payment;
+        mine.endsAt = Date.now() + payment.seconds_left * 1000;
+        drawFeePay(`<div class="text-center space-y-3">
+            ${payment.is_test ? '<p class="text-xs font-semibold text-amber-600">TEST MODE: no real money is paid.</p>' : ""}
+            <p class="text-3xl font-bold text-navy">${rupees(payment.amount)}</p>
+            <img src="${escapeHtml(payment.qr_image_url)}" alt="QR code to pay ${rupees(payment.amount)}" class="fee-qr" onerror="window.KambusAdmin.feeQrMissing()">
+            <p class="text-sm font-semibold text-navy">Scan with any UPI app and pay</p>
+            <p class="text-xs text-ink-muted"><span id="feePayWait">Waiting for the payment…</span> <span id="feePayTime" class="font-mono"></span></p>
+            <p id="feePayError" role="alert" class="hidden text-xs text-rose-600 font-semibold"></p>
+            <button type="button" onclick="window.KambusAdmin.cancelFeeQr()" id="feePayCancel" class="w-full py-2.5 bg-bg hover:bg-slate-200 text-navy font-semibold rounded text-xs">Cancel this QR code</button>
+        </div>`);
+        mine.clock = setInterval(() => feeQrTick(mine), 1000);
+        feeQrTick(mine);
+        watchFeeQr(mine);
+    }
+
+    function feeQrMissing() {
+        feePayError("The QR code picture did not load. Check the internet, then cancel and make a new one.");
+    }
+
+    function feeQrTick(mine) {
+        if (feePay !== mine) { clearInterval(mine.clock); return; }
+        if (document.getElementById("feePayModal").classList.contains("hidden")) { closeFeePayment(); return; }  // closed with Escape or Back
+        const left = Math.max(0, Math.round((mine.endsAt - Date.now()) / 1000));
+        const time = document.getElementById("feePayTime");
+        if (time) time.textContent = `${Math.floor(left / 60)}:${String(left % 60).padStart(2, "0")}`;
+    }
+
+    // Asks until the money is there. A failed question is asked again.
+    async function watchFeeQr(mine) {
+        while (feePay === mine && mine.step === "qr") {
+            await new Promise(done => setTimeout(done, 3000));
+            if (feePay !== mine || mine.step !== "qr") return;
+            try {
+                const payment = await apiRequest(`/admin/fee-payments/${mine.payment.id}`);
+                if (feePay !== mine || mine.step !== "qr") return;
+                if (payment.status !== "waiting") { feeQrEnded(mine, payment); return; }
+                feePayError(payment.problem);
+            } catch (err) {
+                if (feePay === mine && mine.step === "qr") feePayError("No connection. Trying again…");
+            }
+        }
+    }
+
+    function feeQrEnded(mine, payment) {
+        clearInterval(mine.clock);
+        mine.fee = payment.fee;
+        feesById.set(payment.fee.id, payment.fee);
+        if (payment.status === "paid") { showFeePaid(payment); return; }
+        mine.step = "amount";
+        drawAmountStep();
+        feePayError(payment.status === "expired" ? "The time for this QR code is over and nobody paid. Make a new one." : "");
+    }
+
+    async function cancelFeeQr() {
+        const mine = feePay;
+        const button = document.getElementById("feePayCancel");
+        button.disabled = true;
+        try {
+            const payment = await apiRequest(`/admin/fee-payments/${mine.payment.id}/cancel`, { method: "POST" });
+            if (feePay === mine && mine.step === "qr") feeQrEnded(mine, payment);
+        } catch (err) {
+            if (feePay !== mine || mine.step !== "qr") return;
+            button.disabled = false;
+            feePayError(err.message);
+        }
+    }
+
+    function showFeePaid(payment) {
+        const { fee } = feePay;
+        const left = feeLeft(fee);
+        const extra = Math.round((fee.paid_amount - fee.amount) * 100) / 100;
+        feePay.step = "done";
+        drawFeePay(`<div class="text-center space-y-3">
+            <p class="text-xs font-semibold uppercase text-emerald-600">Payment received</p>
+            <p class="text-3xl font-bold text-emerald-600">${rupees(payment.amount)}</p>
+            <p class="text-sm text-navy">Receipt <span class="font-mono font-semibold">${escapeHtml(payment.receipt_number)}</span></p>
+            <p class="text-xs text-ink-muted">${left > 0 ? `${rupees(left)} left to pay` : "Bus fee fully paid"}. The student sees the receipt in the KAMBUS app, and so do parents linked to them.</p>
+            ${extra > 0 ? `<p class="text-xs font-semibold text-rose-600">${rupees(extra)} more than the fee was paid. Return it to the parent.</p>` : ""}
+            <a href="${escapeHtml(API_BASE + payment.receipt_path)}" target="_blank" rel="noopener" class="block w-full py-3 bg-brand hover:bg-brandDark text-white font-semibold rounded shadow text-sm">Open receipt to print or save</a>
+            <button type="button" onclick="window.KambusAdmin.closeFeePayment()" class="w-full py-2.5 bg-bg hover:bg-slate-200 text-navy font-semibold rounded text-xs">Done</button>
+        </div>`);
+        refreshFees();
+    }
+
+    // Closing the window ends the QR code: nobody is left to look at it.
+    function closeFeePayment() {
+        const mine = feePay;
+        feePay = null;
+        if (mine) clearInterval(mine.clock);
+        document.getElementById("feePayModal")?.classList.add("hidden");
+        unlockScroll();
+        if (mine?.step !== "qr") return;
+        apiRequest(`/admin/fee-payments/${mine.payment.id}/cancel`, { method: "POST" }).then(payment => {
+            if (payment.status !== "paid") return;
+            showToast("success", "Payment received", `${rupees(payment.amount)} from ${payment.fee.student_name || "student"} came just before closing.`);
+            refreshFees();
+        }).catch(() => {});  // it ends by itself, and money that came is counted later
+    }
+
+    function recordOpenFeePayment() {
+        const form = document.getElementById("feePayForm");
+        recordFeePayment(feePay.fee.id, form.part.value ? Number(document.getElementById("feePayAmount").value) || null : null);
+    }
+
+    function recordFeePayment(feeId, amount = null) {
+        const fee = feesById.get(feeId);
+        if (!fee) return;
+        const balance = feeLeft(fee);
+        openQuickForm({
+            title: `Payment from ${fee.student_name || "student"}`,
+            submitLabel: "Record payment",
+            fields: [
+                { name: "paid_amount", label: "Amount received (₹)", type: "number", required: true, value: amount ?? balance, max: balance, hint: `${rupees(balance)} left to pay.` },
+                { name: "payment_mode", label: "Payment mode", type: "select", options: ["Cash", "UPI", "Bank Transfer", "Card", "Cheque", "Other"].map(m => ({ value: m, label: m })), required: true },
+                { name: "receipt_number", label: "Your own receipt number", maxlength: 40, hint: "KAMBUS makes a receipt by itself." },
+            ],
+            onSubmit: async v => {
+                const paid = await apiRequest(`/admin/student-fees/${feeId}/pay`, { method: "PUT", body: { ...v, paid_amount: Number(v.paid_amount) } });
+                feesById.set(feeId, paid);
+                if (feePay?.fee.id === feeId) {
+                    feePay.fee = paid;
+                    showFeePaid(paid.payment);
+                    return;
+                }
+                showToast("success", "Payment recorded", `${rupees(v.paid_amount)} from ${fee.student_name || "student"}.`);
+                refreshFees();
+            },
+        });
+    }
+
+    // ── Online payments, for the KAMBUS team: its Razorpay account, and the settlement with each college ──
+
+    let paymentAccount = null;
+    let collegePayments = [];
+    let openCollege = null;  // the college whose money window is open
+
+    const moneyRow = (label, value, strong = false) => `<div class="flex justify-between gap-3 text-sm"><span class="text-ink-muted">${label}</span><span class="${strong ? "font-bold" : "font-semibold"} text-navy text-right break-all">${value}</span></div>`;
+
+    async function loadOnlinePayments() {
+        const el = document.getElementById("feeOnline");
+        try {
+            const [account, colleges] = await Promise.all([apiRequest("/super-admin/payment-account"), apiRequest("/super-admin/college-payments")]);
+            paymentAccount = account;
+            collegePayments = colleges;
+            el.innerHTML = accountCard(account) + colleges.map(collegePaymentCard).join("");
+        } catch (err) { showLoadError(el, err); }
+    }
+
+    function accountCard(a) {
+        const state = a.ready ? (a.is_test ? "Connected in test mode: no real money is paid" : "Connected") : a.key_id ? "The saved keys can’t be read any more. Enter them again." : "Not connected yet";
+        return `<div class="kx-card p-4 space-y-3 border-l-4 ${a.ready ? "border-emerald-500" : "border-amber-500"}">
+            <div><p class="text-sm font-semibold text-navy">KAMBUS’s Razorpay account</p><p class="text-xs text-ink-muted">${state}. Every online bus fee arrives here.</p></div>
+            ${moneyRow("Key ID", escapeHtml(a.key_id || "-"))}
+            ${moneyRow("Webhook secret", a.has_webhook_secret ? "Saved" : "Not set")}
+            <button type="button" onclick="window.KambusAdmin.editPaymentAccount()" class="w-full py-2.5 bg-brand hover:bg-brandDark text-white font-semibold rounded shadow text-xs">${a.key_id ? "Change" : "Connect"}</button>
+            <details class="text-xs text-ink-muted"${a.ready ? "" : " open"}><summary class="font-semibold text-navy">How to connect it</summary>
+                <div class="space-y-2 pt-2">
+                    <p>1. In the Razorpay dashboard, open Account &amp; Settings, then API Keys, and make a key.</p>
+                    <p>2. Enter the Key ID and Key Secret here. Never send them in a message.</p>
+                    <p>3. In Razorpay, open Webhooks and add the address below with the events qr_code.credited and refund.processed. Make up a long secret and enter the same one here. It lets KAMBUS hear of late payments and refunds.</p>
+                    <p class="font-mono text-navy break-all select-all">${escapeHtml(a.webhook_url)}</p>
+                </div>
+            </details>
+        </div>`;
+    }
+
+    function collegePaymentCard(c) {
+        return `<div class="kx-card p-4 flex items-center justify-between gap-3 border-l-4 ${c.enabled ? "border-emerald-500" : "border-slate-300"}">
+            <div class="min-w-0">
+                <p class="text-sm font-semibold text-navy">${escapeHtml(c.name)}</p>
+                <p class="text-xs text-ink-muted">QR code payments ${c.enabled ? "on" : "off"}</p>
+                <p class="text-xs text-ink-muted">Received ${rupees(c.online)} · KAMBUS’s amount ${rupees(c.kambus)} · Sent ${rupees(c.sent)}</p>
+                ${c.balance > 0 ? `<p class="text-xs font-semibold text-amber-600">${rupees(c.balance)} still to settle</p>` : ""}
+            </div>
+            <button type="button" onclick="window.KambusAdmin.openCollegeMoney(${idArg(c.campus_id)})" class="kx-btn text-xs py-1.5 px-3 shrink-0">Open</button>
+        </div>`;
+    }
+
+    function openPaymentSettings() {
+        showSection("fees");
+        showFeeTab("online");
+    }
+
+    function editPaymentAccount() {
+        const a = paymentAccount;
+        if (!a) return;
+        openQuickForm({
+            title: "KAMBUS’s Razorpay account",
+            fields: [
+                { name: "key_id", label: "Key ID", required: true, value: a.key_id, maxlength: 60, hint: "Starts with rzp_live_, or rzp_test_ for trying it out." },
+                { name: "key_secret", label: "Key Secret", type: "password", required: !a.ready, maxlength: 200, hint: a.ready ? "Saved. Leave empty to keep it." : "" },
+                { name: "webhook_secret", label: "Webhook secret", type: "password", maxlength: 200, hint: a.has_webhook_secret ? "Saved. Leave empty to keep it." : "At least 12 characters, the same as in Razorpay." },
+            ],
+            onSubmit: async v => {
+                const body = Object.fromEntries(Object.entries(v).filter(([, value]) => value));
+                await apiRequest("/super-admin/payment-account", { method: "PUT", body });
+                showToast("success", "Saved", "The Razorpay account is connected.");
+                loadOnlinePayments();
+            },
+        });
+        document.querySelectorAll('#quickForm input[type="password"]').forEach(input => { input.autocomplete = "new-password"; });
+    }
+
+    async function openCollegeMoney(campusId) {
+        const college = collegePayments.find(c => c.campus_id === campusId);
+        if (!college) return;
+        openCollege = college;
+        document.getElementById("collegeMoneyTitle").textContent = college.name;
+        document.getElementById("collegeMoneyBody").innerHTML = emptyLine("Loading…");
+        document.getElementById("collegeMoneyModal").classList.remove("hidden");
+        lockScroll();
+        try {
+            const fresh = await apiRequest(`/super-admin/college-payments/${campusId}`);
+            if (openCollege?.campus_id === campusId) drawCollegeMoney(fresh);
+        } catch (err) { if (openCollege?.campus_id === campusId) showLoadError(document.getElementById("collegeMoneyBody"), err); }
+    }
+
+    function drawCollegeMoney(c) {
+        openCollege = c;
+        const line = x => `<div class="flex items-center justify-between gap-3 text-xs py-2 border-t border-line">
+            <div class="min-w-0"><p class="font-semibold text-navy">${rupees(x.amount)} <span class="font-normal text-ink-muted">${x.kind === "kambus" ? "kept by KAMBUS" : "sent to the college"} · ${escapeHtml(x.settled_on)}</span></p>
+                <p class="text-ink-muted break-all">${escapeHtml(x.note)}</p></div>
+            <button type="button" onclick="window.KambusAdmin.removeSettlement(${idArg(x.id)})" class="kx-btn text-xs py-1 px-2 text-ink-muted shrink-0">Remove</button>
+        </div>`;
+        document.getElementById("collegeMoneyBody").innerHTML = `
+            ${paymentAccount?.is_test ? '<p class="text-xs font-semibold text-amber-600">Test mode: these are test payments, no real money.</p>' : ""}
+            <div class="space-y-2">
+                ${moneyRow("Received online", rupees(c.online))}
+                ${moneyRow("KAMBUS’s amount", rupees(c.kambus))}
+                ${moneyRow("Sent to the college", rupees(c.sent))}
+                <div class="pt-2 border-t border-line">${c.balance < 0 ? moneyRow("Sent too much (after a refund)", rupees(-c.balance), true) : moneyRow("Still to settle", rupees(c.balance), true)}</div>
+            </div>
+            ${c.balance > 0 ? `<div class="flex gap-2 text-xs">
+                <button type="button" onclick="window.KambusAdmin.enterKambusAmount()" class="flex-1 py-2.5 bg-bg hover:bg-slate-200 text-navy font-semibold rounded">1. KAMBUS’s amount</button>
+                <button type="button" onclick="window.KambusAdmin.recordCollegeTransfer()" class="flex-1 py-2.5 bg-brand hover:bg-brandDark text-white font-semibold rounded shadow">2. I sent the rest</button>
+            </div>` : ""}
+            <p class="text-[11px] text-ink-muted">Razorpay charged KAMBUS ${rupees(c.gateway_fees)} for these payments. Keep that in mind when you agree on KAMBUS’s amount.${c.cash > 0 ? ` The college’s office also took ${rupees(c.cash)} in cash; that money is with the college and not counted here.` : ""}</p>
+            <div><p class="text-xs font-semibold text-navy pb-1">Settlements</p>${c.settlements.length ? c.settlements.map(line).join("") : '<p class="text-xs text-ink-muted">Nothing yet.</p>'}</div>
+            <button type="button" onclick="window.KambusAdmin.editCollegePayments()" class="w-full py-2.5 bg-bg hover:bg-slate-200 text-navy font-semibold rounded text-xs">Settings</button>`;
+    }
+
+    function closeCollegeMoney() {
+        openCollege = null;
+        document.getElementById("collegeMoneyModal")?.classList.add("hidden");
+        unlockScroll();
+    }
+
+    function editCollegePayments() {
+        const c = openCollege;
+        openQuickForm({
+            title: `Online payments of ${c.name}`,
+            fields: [
+                { name: "enabled", label: "QR code payments", type: "select", required: true, value: String(c.enabled), options: [{ value: "true", label: "On" }, { value: "false", label: "Off" }] },
+                { name: "min_part_amount", label: "Smallest part payment (₹)", type: "number", value: c.min_part_amount, hint: "Leave empty to allow any amount." },
+            ],
+            onSubmit: async v => collegeMoneyChanged(await apiRequest(`/super-admin/college-payments/${c.campus_id}`, {
+                method: "PUT", body: { enabled: v.enabled === "true", min_part_amount: v.min_part_amount ? Number(v.min_part_amount) : null },
+            })),
+        });
+    }
+
+    function collegeMoneyChanged(fresh) {
+        if (openCollege?.campus_id === fresh.campus_id) drawCollegeMoney(fresh);
+        loadOnlinePayments();
+    }
+
+    const addSettlement = (c, kind, v) => apiRequest(`/super-admin/college-payments/${c.campus_id}/settlements`, {
+        method: "POST", body: { ...v, kind, amount: Number(v.amount) },
+    }).then(collegeMoneyChanged);
+
+    function enterKambusAmount() {
+        const c = openCollege;
+        openQuickForm({
+            title: `KAMBUS’s amount from ${c.name}`,
+            fields: [
+                { name: "amount", label: "Amount you agreed on (₹)", type: "number", required: true, max: c.balance, hint: `KAMBUS holds ${rupees(c.balance)}.` },
+                { name: "note", label: "What it is for", required: true, maxlength: 100, hint: "For example: Year 2026-27" },
+                { name: "settled_on", label: "Date (today if empty)", type: "date" },
+            ],
+            onSubmit: v => addSettlement(c, "kambus", v),
+        });
+        const amount = document.getElementById("quickField_amount");
+        amount.oninput = () => {
+            const rest = Math.round((c.balance - Number(amount.value)) * 100) / 100;
+            amount.nextElementSibling.textContent = rest >= 0 ? `${rupees(rest)} is left for the college.` : `KAMBUS only holds ${rupees(c.balance)}.`;
+        };
+    }
+
+    function recordCollegeTransfer() {
+        const c = openCollege;
+        openQuickForm({
+            title: `Money sent to ${c.name}`,
+            submitLabel: "Write down",
+            fields: [
+                { name: "amount", label: "Amount sent (₹)", type: "number", required: true, value: c.balance, max: c.balance,
+                  hint: `${c.kambus ? "" : "KAMBUS’s amount is not entered yet. "}This only writes down a bank transfer you already made. It does not move money.` },
+                { name: "note", label: "Bank reference (UTR)", required: true, maxlength: 100 },
+                { name: "settled_on", label: "Date (today if empty)", type: "date" },
+            ],
+            onSubmit: v => addSettlement(c, "sent", v),
+        });
+    }
+
+    async function removeSettlement(settlementId) {
+        const c = openCollege;
+        if (!await confirm("Remove this from the list? Only do this if it was written down by mistake.")) return;
+        try {
+            collegeMoneyChanged(await apiRequest(`/super-admin/college-payments/${c.campus_id}/settlements/${settlementId}`, { method: "DELETE" }));
+        } catch (err) { showToast("error", "Not removed", err.message); }
+    }
+
+    function waiveFee(feeId) {
+        const fee = feesById.get(feeId);
+        openQuickForm({
+            title: `Waive fee${fee?.student_name ? ` for ${fee.student_name}` : ""}`,
+            submitLabel: "Waive fee",
+            fields: [{ name: "reason", label: "Reason", required: true, maxlength: 500 }],
+            onSubmit: async v => {
+                await apiRequest(`/admin/student-fees/${feeId}/waive`, { method: "PUT", body: { reason: v.reason } });
+                showToast("success", "Fee waived", "");
+                refreshFees();
+            },
+        });
+    }
+
+    // =========================================================================
+    // 9g. COMPLIANCE — Vehicle Docs, Driver Docs, Challans
+    // =========================================================================
+
+    const DOC_LABELS = {
+        rc: "RC", insurance: "Insurance", fitness: "Fitness", permit: "Permit", puc: "PUC",
+        license: "License", medical: "Medical", badge: "Badge", other: "Other",
+    };
+    const docOptions = keys => keys.map(value => ({ value, label: DOC_LABELS[value] }));
+    const shownDocs = new Map();  // "vehicle:12" -> document
+
+    function showComplianceTab(tab) {
+        document.querySelectorAll(".compliance-panel").forEach(p => p.classList.add("hidden"));
+        document.querySelectorAll(".compliance-tab").forEach(b => b.classList.remove("active", "kx-btn-primary"));
+        const panelMap = { overview: "complianceOverview", vehicle: "complianceVehicle", driver: "complianceDriver", challans: "complianceChallans" };
+        document.getElementById(panelMap[tab])?.classList.remove("hidden");
+        document.querySelector(`.compliance-tab[data-ctab="${tab}"]`)?.classList.add("active", "kx-btn-primary");
+        if (tab === "overview") loadComplianceOverview();
+        if (tab === "vehicle") loadVehicleDocs();
+        if (tab === "driver") loadDriverDocs();
+        if (tab === "challans") loadChallans();
+    }
+
+    function expiryText(days) {
+        if (days < 0) return `Expired ${-days} day${days === -1 ? "" : "s"} ago`;
+        return days === 0 ? "Expires today" : `${days} day${days === 1 ? "" : "s"} left`;
+    }
+
+    const expiryColor = status => status === "expired" ? "text-rose-600" : status === "expiring_soon" ? "text-amber-600" : "text-emerald-600";
+
+    /** It is saved either way: expired documents only change what the message says. */
+    function showSaved(saved, title, message) {
+        const lines = saved?.document_warnings || [];
+        if (lines.length) showToast("warning", `${title}, but documents have expired`, lines.join(". "), 10000);
+        else showToast("success", title, message);
+    }
+
+    function expiryListHtml(title, docs, border, color) {
+        if (!docs.length) return "";
+        return `<h3 class="text-sm font-semibold ${color} mt-2">${title} (${docs.length})</h3>` +
+            docs.map(e => `<button type="button" onclick="window.KambusAdmin.${e.bus_id ? "openBusModal" : "openDriverModal"}(${idArg(e.bus_id || e.driver_id)})" class="w-full text-left kx-card p-3 border-l-4 ${border} flex justify-between items-center gap-3">
+                <div class="min-w-0"><span class="text-xs font-bold ${color}">${escapeHtml(DOC_LABELS[e.doc_type] || e.doc_type)}</span>
+                <p class="text-sm">${escapeHtml(e.bus_number ? `Bus ${e.bus_number}` : e.driver_name || "")}${e.doc_number ? `, ${escapeHtml(e.doc_number)}` : ""}</p></div>
+                <span class="text-xs ${color} shrink-0">${expiryText(e.days_until_expiry)}</span>
+            </button>`).join("");
+    }
+
+    async function loadComplianceOverview() {
+        try {
+            const d = await apiRequest("/admin/compliance/overview");
+            document.getElementById("compVehicleDocs").textContent = d.total_vehicle_docs;
+            document.getElementById("compDriverDocs").textContent = d.total_driver_docs;
+            document.getElementById("compUnpaidChallans").textContent = d.unpaid_challans;
+            document.getElementById("compUnpaidFines").textContent = rupees(d.unpaid_fine_total);
+            document.getElementById("compExpiredList").innerHTML = expiryListHtml("Expired documents",
+                [...(d.expired_vehicle_docs || []), ...(d.expired_driver_docs || [])], "border-rose-500", "text-rose-600");
+            document.getElementById("compExpiringList").innerHTML = expiryListHtml("Expiring soon",
+                [...(d.expiring_vehicle_docs || []), ...(d.expiring_driver_docs || [])], "border-amber-400", "text-amber-600");
+        } catch (err) { showToast("error", "Couldn’t load compliance", err.message); }
+    }
+
+    // Vehicle and driver documents differ only in whose they are.
+    const DOC_KINDS = {
+        vehicle: { window: "busDetailsModal", records: "modalBusRecords", shownId: () => currentViewingBusId, picker: "compVehicleBusId", list: "vehicleDocsList", path: "/admin/vehicle-documents", owner: "bus_id",
+            options: busOptions, choose: "Choose a bus", types: ["rc", "insurance", "fitness", "permit", "puc", "other"] },
+        driver: { window: "driverDetailsModal", records: "modalDriverRecords", shownId: () => viewingDriverId, picker: "compDriverId", list: "driverDocsList", path: "/admin/driver-documents", owner: "driver_id",
+            options: driverOptions, choose: "Choose a driver", types: ["license", "medical", "badge", "other"] },
+    };
+
+    function docCard(kindName, d) {
+        shownDocs.set(`${kindName}:${d.id}`, d);
+        return `<div class="kx-card p-3 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div class="min-w-0">
+                <span class="text-xs font-bold ${expiryColor(d.expiry_status)}">${escapeHtml(DOC_LABELS[d.doc_type] || d.doc_type)}</span>
+                <span class="text-xs text-ink-muted ml-1">${escapeHtml(d.doc_number || "")}</span>
+                <p class="text-[11px] ${d.expiry_status === "expired" ? "text-rose-600 font-semibold" : "text-ink-muted"}">${d.expires_at ? `Valid until ${escapeHtml(d.expires_at)} (${expiryText(d.days_until_expiry)})` : "No expiry date"}</p>
+                ${d.notes ? `<p class="text-[10px] text-ink-muted mt-1">${escapeHtml(d.notes)}</p>` : ""}
+            </div>
+            <div class="flex gap-1">
+                <button type="button" onclick="window.KambusAdmin.${kindName === "vehicle" ? "editVehicleDoc" : "editDriverDoc"}(${idArg(d.id)})" class="text-xs kx-btn py-1 px-2">Edit</button>
+                ${kindName === "vehicle" ? `<button type="button" onclick="window.KambusAdmin.deleteVehicleDoc(${idArg(d.id)})" class="text-xs kx-btn py-1 px-2 text-rose-600">Delete</button>` : ""}
+            </div>
+        </div>`;
+    }
+
+    /** The documents and challans inside the window of one bus or one driver. */
+    async function loadRecords(kindName, ownerId) {
+        const kind = DOC_KINDS[kindName];
+        const el = document.getElementById(kind.records);
+        const current = () => Number(kind.shownId()) === Number(ownerId);
+        el.innerHTML = emptyLine("Loading…");
+        try {
+            const [docs, challans] = await Promise.all([
+                apiRequest(`${kind.path}/${ownerId}`),
+                apiRequest(`/admin/challans?${kind.owner}=${ownerId}`),
+            ]);
+            if (!current()) return;
+            el.innerHTML = (docs.map(d => docCard(kindName, d)).join("") || `<p class="text-ink-muted">No documents added yet.</p>`) +
+                (challans.map(challanCard).join("") || `<p class="text-ink-muted">No challans.</p>`);
+        } catch (err) {
+            if (current()) showLoadError(el, err);
+        }
+    }
+
+    /** After a change: whatever shows documents or challans now shows it. */
+    function refreshRecords() {
+        for (const [kindName, kind] of Object.entries(DOC_KINDS)) {
+            if (!document.getElementById(kind.window).classList.contains("hidden")) loadRecords(kindName, kind.shownId());
+        }
+        if (activeSection === "compliance") showComplianceTab(document.querySelector(".compliance-tab.active")?.dataset.ctab || "overview");
+    }
+
+    async function loadDocs(kindName) {
+        const kind = DOC_KINDS[kindName];
+        const el = document.getElementById(kind.list);
+        try {
+            await fillPicker(kind.picker, kind.options, kind.choose);
+            const ownerId = document.getElementById(kind.picker).value;
+            if (!ownerId) { el.innerHTML = emptyLine(`${kind.choose} to see its documents.`.replace("driver to see its", "driver to see their")); return; }
+            const docs = await apiRequest(`${kind.path}/${ownerId}`);
+            if (document.getElementById(kind.picker).value !== ownerId) return;
+            el.innerHTML = docs.map(d => docCard(kindName, d)).join("") || emptyLine("No documents added yet.");
+        } catch (err) { showLoadError(el, err); }
+    }
+
+    async function showAddDoc(kindName, ownerId) {
+        const kind = DOC_KINDS[kindName];
+        try {
+            const owners = await kind.options();
+            openQuickForm({
+                title: kindName === "vehicle" ? "Add vehicle document" : "Add driver document",
+                fields: [
+                    { name: "owner", label: kindName === "vehicle" ? "Bus" : "Driver", type: "select", required: true, options: owners, value: ownerId || document.getElementById(kind.picker).value },
+                    { name: "doc_type", label: "Document", type: "select", required: true, options: docOptions(kind.types) },
+                    { name: "doc_number", label: "Document number", hint: kindName === "driver" ? "A licence takes the number from the driver’s profile when this is empty." : "" },
+                    { name: "expires_at", label: "Expiry date", type: "date" },
+                    { name: "notes", label: "Notes", maxlength: 500 },
+                ],
+                onSubmit: async ({ owner, ...doc }) => {
+                    await apiRequest(kind.path, { method: "POST", body: { ...doc, [kind.owner]: Number(owner) } });
+                    showToast("success", "Document added", DOC_LABELS[doc.doc_type]);
+                    await fillPicker(kind.picker, kind.options, kind.choose);
+                    document.getElementById(kind.picker).value = owner;
+                    refreshRecords();
+                },
+            });
+        } catch (err) { showToast("error", "Couldn’t open the form", err.message); }
+    }
+
+    function editDoc(kindName, docId) {
+        const kind = DOC_KINDS[kindName];
+        const doc = shownDocs.get(`${kindName}:${docId}`);
+        if (!doc) return;
+        openQuickForm({
+            title: `Edit ${DOC_LABELS[doc.doc_type] || "document"}`,
+            fields: [
+                { name: "doc_number", label: "Document number", value: doc.doc_number },
+                { name: "expires_at", label: "Expiry date", type: "date", value: doc.expires_at },
+                { name: "notes", label: "Notes", value: doc.notes, maxlength: 500 },
+            ],
+            onSubmit: async v => {
+                // "" clears a value; the server leaves out what is null.
+                const body = Object.fromEntries(Object.entries(v).map(([key, value]) => [key, value ?? ""]));
+                await apiRequest(`${kind.path}/${docId}`, { method: "PUT", body });
+                showToast("success", "Document updated", "");
+                refreshRecords();
+            },
+        });
+    }
+
+    const loadVehicleDocs = () => loadDocs("vehicle");
+    const loadDriverDocs = () => loadDocs("driver");
+    const showAddVehicleDoc = () => showAddDoc("vehicle");
+    const showAddDriverDoc = () => showAddDoc("driver");
+    const addDocHere = kindName => showAddDoc(kindName, DOC_KINDS[kindName].shownId());
+    const addChallanHere = kindName => showAddChallan({ [DOC_KINDS[kindName].owner]: DOC_KINDS[kindName].shownId() });
+    const editVehicleDoc = docId => editDoc("vehicle", docId);
+    const editDriverDoc = docId => editDoc("driver", docId);
+
+    async function deleteVehicleDoc(docId) {
+        if (!await confirm("Delete this document?")) return;
+        try {
+            await apiRequest(`/admin/vehicle-documents/${docId}`, { method: "DELETE" });
+            showToast("success", "Document deleted", "");
+            refreshRecords();
+        } catch (err) { showToast("error", "Couldn’t delete", err.message); }
+    }
+
+    // --- Challans ---
+    function challanCard(c) {
+        return `<div class="kx-card p-3 border-l-4 ${c.paid ? 'border-emerald-400' : 'border-rose-500'}">
+            <div class="flex justify-between items-start gap-3">
+                <div class="min-w-0">
+                    <span class="text-sm font-semibold">${escapeHtml(c.violation_type)}</span>
+                    ${c.challan_number ? `<span class="text-xs text-ink-muted ml-2">#${escapeHtml(c.challan_number)}</span>` : ""}
+                    <p class="text-[11px] text-ink-muted">${[c.violation_date, c.bus_number && `Bus ${c.bus_number}`, c.driver_name].filter(Boolean).map(escapeHtml).join(" · ")}</p>
+                    ${c.notes ? `<p class="text-[10px] text-ink-muted">${escapeHtml(c.notes)}</p>` : ""}
+                </div>
+                <div class="text-right shrink-0">
+                    <p class="text-sm font-bold ${c.paid ? 'text-emerald-600' : 'text-rose-600'}">${rupees(c.fine_amount)}</p>
+                    ${c.paid ? `<span class="text-[10px] text-emerald-600">Paid ${escapeHtml(c.paid_at || "")}</span>` :
+                    `<button type="button" onclick="window.KambusAdmin.markChallanPaid(${idArg(c.id)})" class="text-xs py-1 px-2 mt-1 bg-emerald-600 text-white hover:bg-emerald-700 rounded">Mark Paid</button>`}
+                </div>
+            </div>
+        </div>`;
+    }
+
+    async function loadChallans() {
+        const el = document.getElementById("challansList");
+        const paid = document.getElementById("compChallanFilter")?.value || "all";
+        try {
+            const challans = await apiRequest(`/admin/challans?paid=${paid}`);
+            el.innerHTML = challans.map(challanCard).join("") || emptyLine("No challans found.");
+        } catch (err) { showLoadError(el, err); }
+    }
+
+    async function showAddChallan({ bus_id = "", driver_id = "" } = {}) {
+        try {
+            const [buses, drivers] = await Promise.all([busOptions(), driverOptions()]);
+            openQuickForm({
+                title: "Add challan",
+                fields: [
+                    { name: "violation_type", label: "Violation", required: true, hint: "For example: Overspeeding, Signal jump" },
+                    { name: "violation_date", label: "Violation date", type: "date", required: true },
+                    { name: "bus_id", label: "Bus", type: "select", options: buses, value: bus_id },
+                    { name: "driver_id", label: "Driver", type: "select", options: drivers, value: driver_id },
+                    { name: "fine_amount", label: "Fine amount (₹)", type: "number" },
+                    { name: "challan_number", label: "Challan number" },
+                ],
+                onSubmit: async v => {
+                    await apiRequest("/admin/challans", {
+                        method: "POST",
+                        body: {
+                            ...v,
+                            bus_id: v.bus_id ? Number(v.bus_id) : null,
+                            driver_id: v.driver_id ? Number(v.driver_id) : null,
+                            fine_amount: v.fine_amount ? Number(v.fine_amount) : null,
+                        },
+                    });
+                    showToast("success", "Challan added", v.violation_type);
+                    refreshRecords();
+                },
+            });
+        } catch (err) { showToast("error", "Couldn’t open the form", err.message); }
+    }
+
+    async function markChallanPaid(challanId) {
+        if (!await confirm("Mark this challan as paid?")) return;
+        try {
+            await apiRequest(`/admin/challans/${challanId}/pay`, { method: "PUT" });
+            showToast("success", "Challan marked as paid", "");
+            refreshRecords();
+        } catch (err) { showToast("error", "Couldn’t update", err.message); }
+    }
+
+    // =========================================================================
+    // 9h. A TAPPED NOTIFICATION OPENS ITS SCREEN (notification-center.js)
+    // =========================================================================
+
+    const NOTIFICATION_SECTIONS = {
+        sos_alert: "sos-alerts", overspeed_alert: "speed-alerts", permanent_stop_request: "permanent-stop-requests",
+        emergency_sos: "alerts", detour_alert: "alerts", delay_alert: "alerts", bus_breakdown: "alerts",
+    };
+
+    async function openNotification(type, payload) {
+        const campusId = Number(payload.campus_id);
+        if (campusId && isPlatformSuperAdmin() && campusId !== Number(getSelectedCampusId())) await handleCampusContextChange(campusId);
+        const busId = Number(payload.bus_id);
+        if (type === "documents_expired" && busId) {
+            showSection("buses");
+            openBusModal(busId);
+        } else if (type === "payment_settings") {
+            openPaymentSettings();
+        } else if (type === "group_request") {
+            showSection(payload.kind === "complaint" ? "complaints" : "messages");
+        } else if (Object.hasOwn(NOTIFICATION_SECTIONS, type)) {
+            showSection(NOTIFICATION_SECTIONS[type]);
+        } else {
+            return false;
+        }
+        return true;
+    }
+    window.kambusOpenNotification = openNotification;
+
+    // =========================================================================
     // 10. TODAY'S OPERATIONS
     // =========================================================================
 
@@ -3468,7 +6982,7 @@
         if (!container) return;
 
         try {
-            const data = await apiRequest("/admin/today-operations");
+            const data = await loadList(container, "/admin/today-operations", null, loadTodayOperations);
 
             document.getElementById("opsBusesActive").textContent = data.buses_summary.active_now || 0;
             document.getElementById("opsBusesNotStarted").textContent = data.buses_summary.not_started || 0;
@@ -3504,22 +7018,22 @@
 
             if (data.buses && data.buses.length > 0) {
                 html += `<div class="mb-3"><h5 class="text-[11px] font-black text-slate-400 uppercase">Buses</h5>` +
-                    data.buses.map(b => `<div onclick="window.KambusAdmin.openBusModal(${b.bus_id})" class="p-2 hover:bg-slate-50 rounded cursor-pointer text-xs font-bold text-slate-900 flex items-center gap-1.5"><svg class="w-3.5 h-3.5 text-ink-muted shrink-0"><use href="icons.svg#icon-bus"/></svg><span>Bus ${escapeHtml(b.bus_number)} (${escapeHtml(b.driver_name || 'No driver')}) &rarr;</span></div>`).join("") + `</div>`;
+                    data.buses.map(b => `<div onclick="window.KambusAdmin.openBusModal(${idArg(b.bus_id)})" class="p-2 hover:bg-slate-50 rounded cursor-pointer text-xs font-bold text-slate-900 flex items-center gap-1.5"><svg class="w-3.5 h-3.5 text-ink-muted shrink-0"><use href="icons.svg#icon-bus"/></svg><span>Bus ${escapeHtml(b.bus_number)} (${escapeHtml(b.driver_name || 'No driver')}) &rarr;</span></div>`).join("") + `</div>`;
             }
 
             if (data.drivers && data.drivers.length > 0) {
                 html += `<div class="mb-3"><h5 class="text-[11px] font-black text-slate-400 uppercase">Drivers</h5>` +
-                    data.drivers.map(d => `<div onclick="window.KambusAdmin.openDriverModal(${d.driver_id})" class="p-2 hover:bg-slate-50 rounded cursor-pointer text-xs font-bold text-slate-900 flex items-center gap-1.5"><svg class="w-3.5 h-3.5 text-ink-muted shrink-0"><use href="icons.svg#icon-user-tie"/></svg><span>${escapeHtml(d.name)} (${escapeHtml(d.driver_code)}) &rarr;</span></div>`).join("") + `</div>`;
+                    data.drivers.map(d => `<div onclick="window.KambusAdmin.openDriverModal(${idArg(d.driver_id)})" class="p-2 hover:bg-slate-50 rounded cursor-pointer text-xs font-bold text-slate-900 flex items-center gap-1.5"><svg class="w-3.5 h-3.5 text-ink-muted shrink-0"><use href="icons.svg#icon-user-tie"/></svg><span>${escapeHtml(d.name)} (${escapeHtml(d.driver_code)}) &rarr;</span></div>`).join("") + `</div>`;
             }
 
             if (data.students && data.students.length > 0) {
                 html += `<div class="mb-3"><h5 class="text-[11px] font-black text-slate-400 uppercase">Students</h5>` +
-                    data.students.map(s => `<div onclick="window.KambusAdmin.openAssignStudentModal(${s.student_id}, ${jsArg(s.name)}, ${s.bus_id || 'null'}, ${s.stop_id || 'null'})" class="p-2 hover:bg-slate-50 rounded cursor-pointer text-xs font-bold text-slate-900 flex items-center gap-1.5"><svg class="w-3.5 h-3.5 text-ink-muted shrink-0"><use href="icons.svg#icon-user-graduate"/></svg><span>${escapeHtml(s.name)} - ${escapeHtml(s.roll_number)} (${escapeHtml(s.bus_number ? 'Bus ' + s.bus_number : 'No bus')}) &rarr;</span></div>`).join("") + `</div>`;
+                    data.students.map(s => `<div onclick="window.KambusAdmin.openAssignStudentModal(${idArg(s.student_id)}, ${jsArg(s.name)}, ${idArg(s.bus_id)}, ${idArg(s.stop_id)})" class="p-2 hover:bg-slate-50 rounded cursor-pointer text-xs font-bold text-slate-900 flex items-center gap-1.5"><svg class="w-3.5 h-3.5 text-ink-muted shrink-0"><use href="icons.svg#icon-user-graduate"/></svg><span>${escapeHtml(s.name)} - ${escapeHtml(s.roll_number)} (${escapeHtml(s.bus_number ? 'Bus ' + s.bus_number : 'No bus')}) &rarr;</span></div>`).join("") + `</div>`;
             }
 
             if (data.routes && data.routes.length > 0) {
                 html += `<div class="mb-3"><h5 class="text-[11px] font-black text-slate-400 uppercase">Routes</h5>` +
-                    data.routes.map(r => `<div onclick="window.KambusAdmin.previewRouteRoadMap(${r.route_id})" class="p-2 hover:bg-slate-50 rounded cursor-pointer text-xs font-bold text-slate-900 flex items-center gap-1.5"><svg class="w-3.5 h-3.5 text-ink-muted shrink-0"><use href="icons.svg#icon-route"/></svg><span>${escapeHtml(r.name)} (${r.stops_count} stops) &rarr;</span></div>`).join("") + `</div>`;
+                    data.routes.map(r => `<div onclick="window.KambusAdmin.previewRouteRoadMap(${idArg(r.route_id)})" class="p-2 hover:bg-slate-50 rounded cursor-pointer text-xs font-bold text-slate-900 flex items-center gap-1.5"><svg class="w-3.5 h-3.5 text-ink-muted shrink-0"><use href="icons.svg#icon-route"/></svg><span>${escapeHtml(r.name)} (${r.stops_count} stops) &rarr;</span></div>`).join("") + `</div>`;
             }
 
             if (data.stops && data.stops.length > 0) {
@@ -3537,12 +7051,26 @@
     // 12. ADMIN ACTIVITY LOGS
     // =========================================================================
 
+    // "UPDATE_DRIVER" -> "Updated driver"
+    function describeAction(action) {
+        const verbs = { add: "Added", create: "Added", update: "Updated", edit: "Updated", delete: "Deleted", remove: "Removed", assign: "Assigned", send: "Sent", reset: "Reset", approve: "Approved", reject: "Rejected", resolve: "Resolved", record: "Recorded", waive: "Waived", pay: "Paid", review: "Reviewed" };
+        const words = String(action || "").toLowerCase().split(/[_\s]+/).filter(Boolean);
+        if (words.length === 0) return "Change";
+        const first = verbs[words[0]] || words[0].charAt(0).toUpperCase() + words[0].slice(1);
+        return [first, ...words.slice(1)].join(" ").replace(/\bsos\b/, "SOS");
+    }
+
+    // The server writes "12 has started its trip."
+    function withBusWord(message) {
+        return String(message ?? "").replace(/^(\w*\d\w*) has /, "Bus $1 has ");
+    }
+
     async function loadActivityLogs() {
         const container = document.getElementById("activityLogsList");
         if (!container) return;
 
         try {
-            const data = await apiRequest("/admin/activity-logs");
+            const data = await loadList(container, "/admin/activity-logs", null, loadActivityLogs);
             const logs = data.logs || [];
 
             if (logs.length === 0) {
@@ -3551,9 +7079,9 @@
             }
 
             container.innerHTML = logs.map(l => `
-                <div class="p-3.5 bg-white border border-slate-200/90 rounded flex items-center justify-between text-xs">
-                    <div>
-                        <span class="font-black text-slate-900">${escapeHtml(l.action)}</span>
+                <div class="p-4 kx-card flex items-center justify-between gap-3 text-xs">
+                    <div class="min-w-0">
+                        <span class="font-black text-slate-900">${escapeHtml(describeAction(l.action))}</span>
                         <p class="text-slate-600 mt-0.5">${escapeHtml(l.details || "")}</p>
                     </div>
                     <div class="text-right text-[11px] text-slate-400 shrink-0">
@@ -3571,6 +7099,22 @@
     // WEBSOCKET REAL-TIME DISPATCH FOR ADMIN
     // =========================================================================
 
+    const ADMIN_WS_PING_MS = 25000;
+    const ADMIN_WS_RETRY_MAX_MS = 30000;
+    let adminWsPingTimer = null;
+    let adminWsRetryMs = 4000;
+    let adminWsHasConnected = false;
+
+    function scheduleAdminWebSocketReconnect() {
+        if (adminWsTimer) return;
+        adminWsTimer = setTimeout(() => {
+            // Clear the handle first, or every later drop thinks a retry is already queued.
+            adminWsTimer = null;
+            initAdminWebSocket();
+        }, adminWsRetryMs);
+        adminWsRetryMs = Math.min(adminWsRetryMs * 2, ADMIN_WS_RETRY_MAX_MS);
+    }
+
     function initAdminWebSocket() {
         const token = getToken();
         if (!token) return;
@@ -3578,16 +7122,47 @@
         if (adminSocket && (adminSocket.readyState === WebSocket.OPEN || adminSocket.readyState === WebSocket.CONNECTING)) {
             return;
         }
+        if (adminWsTimer) {
+            clearTimeout(adminWsTimer);
+            adminWsTimer = null;
+        }
 
         try {
-            adminSocket = new WebSocket(`${WS_BASE}/ws/notifications?token=${encodeURIComponent(token)}`);
+            const socket = window.KambusAuth.openNotificationSocket(WS_BASE, token);
+            adminSocket = socket;
 
-            adminSocket.onmessage = event => {
+            socket.onopen = () => {
+                adminWsRetryMs = 4000;
+                if (adminWsPingTimer) clearInterval(adminWsPingTimer);
+                // Keep-alive: idle connections are closed by the hosting proxy.
+                adminWsPingTimer = setInterval(() => {
+                    if (socket.readyState === WebSocket.OPEN) {
+                        try { socket.send("ping"); } catch (e) {}
+                    }
+                }, ADMIN_WS_PING_MS);
+                if (adminWsHasConnected) {
+                    // Alerts sent while disconnected were missed: refresh what they would have updated.
+                    loadDashboard(true);
+                    if (activeSection === "alerts") loadAlerts();
+                }
+                adminWsHasConnected = true;
+            };
+
+            socket.onmessage = event => {
                 try {
                     if (event.data === "pong") return;
                     const data = JSON.parse(event.data);
 
-                    if (data.type === "emergency_sos") {
+                    if (data.type === "entitlements_updated") {
+                        loadAdminCampusEntitlements();
+                        return;
+                    }
+
+                    if (data.type === "bus_breakdown") {
+                        showToast("error", data.title || "Bus breakdown reported", data.message);
+                        loadDashboard();
+                        loadAlerts();
+                    } else if (data.type === "emergency_sos") {
                         showToast("error", data.title || "URGENT EMERGENCY SOS", data.message);
                         loadDashboard();
                         loadAlerts();
@@ -3595,6 +7170,15 @@
                         showToast("warning", data.title || "Route Detour Reported", data.message);
                         loadDashboard();
                         loadAlerts();
+                    } else if (data.type === "delay_alert") {
+                        showToast("warning", data.title || "Bus delayed", data.message);
+                        loadAlerts();
+                    } else if (data.type === "group_request") {
+                        showToast("info", data.title, data.message);
+                        for (const [section, id, kind] of [["messages", "groupRequestsList", "request"], ["complaints", "groupComplaintsList", "complaint"]]) {
+                            const list = document.getElementById(id);
+                            if (activeSection === section && list && !hasUnsentText(list)) loadGroupRequests(kind);
+                        }
                     } else if (data.title || data.message) {
                         showToast("info", data.title || "KAMBUS Update", data.message);
                         loadDashboard();
@@ -3602,13 +7186,18 @@
                 } catch (e) {}
             };
 
-            adminSocket.onclose = () => {
-                adminSocket = null;
-                if (!adminWsTimer) {
-                    adminWsTimer = setTimeout(initAdminWebSocket, 4000);
+            socket.onclose = () => {
+                if (adminSocket === socket) adminSocket = null;
+                if (adminWsPingTimer) {
+                    clearInterval(adminWsPingTimer);
+                    adminWsPingTimer = null;
                 }
+                scheduleAdminWebSocketReconnect();
             };
-        } catch (e) {}
+        } catch (e) {
+            adminSocket = null;
+            scheduleAdminWebSocketReconnect();
+        }
     }
 
     // =========================================================================
@@ -3636,13 +7225,13 @@
 
         if (!campusId) {
             if (badge) {
-                badge.className = "inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold bg-amber-100 text-amber-900 border border-amber-300 shadow-2xs";
-                badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-amber-500 animate-pulse"></span>No Campus Selected`;
+                badge.className = "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-navy-900/60 text-slate-300 border border-slate-600/60 shadow-2xs";
+                badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-slate-400 animate-pulse"></span>No Campus Selected`;
                 badge.classList.remove("hidden");
             }
             if (banner) {
-                banner.className = "p-3 rounded-lg border border-amber-200 bg-amber-50/80 text-amber-900 text-xs flex items-center justify-between";
-                banner.innerHTML = `<span><strong>Notice:</strong> No campus currently selected. Select a campus from the top navigation to view operational data.</span>`;
+                banner.className = "p-3.5 rounded-xl border border-line bg-surface text-navy text-xs flex items-center justify-between shadow-xs";
+                banner.innerHTML = `<span class="text-ink-muted"><strong class="text-navy">Notice:</strong> No campus currently selected. Select a campus from the top navigation to view operational data.</span>`;
                 banner.classList.remove("hidden");
             }
             return;
@@ -3651,16 +7240,16 @@
         const campus = (cachedCampuses || []).find(c => c.id === campusId);
         const campusName = campus ? campus.name : `Campus ${campusId}`;
         const isSchool = campus ? (campus.campus_type === 'school' || campus.type === 'school') : false;
-        const typeBadge = isSchool ? '🏫 School' : '🎓 College';
+        const typeBadge = isSchool ? 'School' : 'College';
 
         if (badge) {
-            badge.className = `inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full text-[11px] font-bold ${isSchool ? 'bg-amber-100 text-amber-900 border border-amber-300' : 'bg-blue-100 text-blue-900 border border-blue-300'} shadow-2xs`;
-            badge.innerHTML = `<span class="w-2 h-2 rounded-full ${isSchool ? 'bg-amber-600' : 'bg-blue-600'}"></span>${escapeHtml(campusName)} &bull; ${typeBadge}`;
+            badge.className = "inline-flex items-center gap-1.5 px-3 py-1 rounded-full text-[11px] font-bold bg-navy-900 text-white border border-teal-500/40 shadow-2xs";
+            badge.innerHTML = `<span class="w-2 h-2 rounded-full bg-teal-400"></span>${escapeHtml(campusName)} &bull; ${typeBadge}`;
             badge.classList.remove("hidden");
         }
         if (banner) {
-            banner.className = `p-3 rounded-lg border ${isSchool ? 'border-amber-200 bg-amber-50/70 text-amber-900' : 'border-blue-200 bg-blue-50/70 text-blue-900'} text-xs flex items-center justify-between`;
-            banner.innerHTML = `<span>Active Context: <strong>${escapeHtml(campusName)} (ID: ${campusId})</strong> &bull; <span class="font-bold">${typeBadge}</span>. Showing scoped fleet, routes, and ${isSchool ? 'student & parent' : 'student'} data.</span>`;
+            banner.className = "p-3.5 rounded-xl border border-teal-500/25 bg-teal-50/40 text-navy text-xs flex items-center justify-between shadow-xs";
+            banner.innerHTML = `<span>Active Context: <strong class="text-navy">${escapeHtml(campusName)} (ID: ${escapeHtml(campusId)})</strong> &bull; <span class="font-bold text-teal-700">${typeBadge}</span>. Showing scoped fleet, routes, and ${isSchool ? 'student & parent' : 'student'} data.</span>`;
             banner.classList.remove("hidden");
         }
 
@@ -3683,12 +7272,10 @@
         const container = document.getElementById("superAdminCampusSelectorContainer");
         const mobileBar = document.getElementById("superAdminMobileCampusBar");
         if (container) {
-            container.classList.remove("hidden");
-            container.classList.add("lg:flex");
+            container.classList.add("is-active");
         }
         if (mobileBar) {
-            mobileBar.classList.remove("hidden");
-            mobileBar.classList.add("flex");
+            mobileBar.classList.add("is-active");
         }
 
         const savedCampusId = getSelectedCampusId();
@@ -3700,6 +7287,7 @@
                 cachedCampuses = Array.isArray(data) ? data : [];
             }
             updateCampusDropdowns(cachedCampuses);
+            refreshCollegeLocation();
         } catch (e) {
             console.warn("Could not load campuses for context switcher:", e);
         }
@@ -3711,6 +7299,7 @@
         const parsedId = newCampusId ? parseInt(newCampusId, 10) : null;
         setSelectedCampusId(parsedId);
         updateCampusHeaderDisplay(parsedId);
+        refreshCollegeLocation();
 
         // Synchronize desktop & mobile dropdowns
         const superAdminSelect = document.getElementById("superAdminCampusSelect");
@@ -3723,7 +7312,9 @@
         }
 
         // Reset operational caches so no stale data from previous campus lingers
+        clearResponseCache();
         cachedBuses = [];
+        cachedDrivers = [];
         cachedRoutes = [];
         cachedStops = [];
         cachedStudents = [];
@@ -3735,10 +7326,14 @@
             loadRoutesDropdown();
             loadStopsDropdown();
         } else {
-            document.querySelectorAll(".bus-select-dropdown").forEach(s => { s.innerHTML = `<option value="">-- Select Campus First --</option>`; });
-            document.querySelectorAll(".route-select-dropdown").forEach(s => { s.innerHTML = `<option value="">-- Select Campus First --</option>`; });
-            document.querySelectorAll(".stop-select-dropdown").forEach(s => { s.innerHTML = `<option value="">-- Select Campus First --</option>`; });
+            document.querySelectorAll(".bus-select-dropdown").forEach(s => { s.innerHTML = `<option value="">Select Campus First</option>`; });
+            document.querySelectorAll(".route-select-dropdown").forEach(s => { s.innerHTML = `<option value="">Select Campus First</option>`; });
+            document.querySelectorAll(".stop-select-dropdown").forEach(s => { s.innerHTML = `<option value="">Select Campus First</option>`; });
         }
+
+        // Refresh campus entitlements for newly selected campus context
+        await loadAdminCampusEntitlements(parsedId);
+        schedulePreload();
 
         // Refresh whichever section is currently active
         switch (activeSection) {
@@ -3770,10 +7365,10 @@
         if (!Array.isArray(campuses)) return;
 
         const currentSelected = getSelectedCampusId();
-        const activeCampusOptions = `<option value="">-- Select Campus --</option>` +
+        const activeCampusOptions = `<option value="">Select Campus</option>` +
             campuses.filter(c => c.is_active !== false).map(c => {
-                const typeLabel = (c.campus_type === 'school' || c.type === 'school') ? '🏫 School' : '🎓 College';
-                return `<option value="${c.id}">${escapeHtml(c.name)} (${typeLabel})</option>`;
+                const typeLabel = (c.campus_type === 'school' || c.type === 'school') ? 'School' : 'College';
+                return `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (${typeLabel})</option>`;
             }).join("");
 
         // Dropdown in Top Header (Super-Admin Campus Context Switcher)
@@ -3812,8 +7407,8 @@
         if (addParentSelect) {
             const currentVal = addParentSelect.value || currentSelected;
             const schoolCampuses = campuses.filter(c => c.is_active !== false && (c.campus_type === 'school' || c.type === 'school'));
-            addParentSelect.innerHTML = `<option value="">-- Select School Campus --</option>` +
-                schoolCampuses.map(c => `<option value="${c.id}">${escapeHtml(c.name)} (School ID: ${c.id})</option>`).join("");
+            addParentSelect.innerHTML = `<option value="">Select School Campus</option>` +
+                schoolCampuses.map(c => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (School ID: ${escapeHtml(c.id)})</option>`).join("");
             if (currentVal && schoolCampuses.some(c => String(c.id) === String(currentVal))) {
                 addParentSelect.value = String(currentVal);
             }
@@ -3824,7 +7419,7 @@
         if (addAdminSelect) {
             const currentVal = addAdminSelect.value;
             addAdminSelect.innerHTML = campuses.map(c =>
-                `<option value="${c.id}">${escapeHtml(c.name)} (ID: ${c.id})${!c.is_active ? ' - Inactive' : ''}</option>`
+                `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (ID: ${escapeHtml(c.id)})${!c.is_active ? ' - Inactive' : ''}</option>`
             ).join("");
             if (currentVal && campuses.some(c => String(c.id) === String(currentVal))) {
                 addAdminSelect.value = currentVal;
@@ -3836,9 +7431,9 @@
         if (allotSelect) {
             const currentVal = allotSelect.value;
             allotSelect.innerHTML = `
-                <option value="">-- Choose Target Campus --</option>
+                <option value="">Choose Target Campus</option>
                 ${campuses.map(c => `
-                    <option value="${c.id}">${escapeHtml(c.name)} (ID: ${c.id})${!c.is_active ? ' - Inactive' : ''}</option>
+                    <option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (ID: ${escapeHtml(c.id)})${!c.is_active ? ' - Inactive' : ''}</option>
                 `).join("")}
             `;
             if (currentVal && campuses.some(c => String(c.id) === String(currentVal))) {
@@ -3855,9 +7450,10 @@
             const data = await apiRequest("/super-admin/campuses");
             cachedCampuses = Array.isArray(data) ? data : [];
             updateCampusDropdowns(cachedCampuses);
+            refreshCollegeLocation();
 
             if (cachedCampuses.length === 0) {
-                container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400 bg-white border border-slate-200/90 rounded">No campuses provisioned yet. Use Create Campus to add one.</div>`;
+                container.innerHTML = `<div class="kx-empty-card text-xs text-slate-400">No campuses provisioned yet. Use Create Campus to add one.</div>`;
                 return;
             }
 
@@ -3894,8 +7490,8 @@
                                         </td>
                                         <td class="p-3.5 space-x-1">
                                             ${(c.campus_type === 'school' || c.type === 'school')
-                                                ? '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">🏫 School</span>'
-                                                : '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-800 border border-blue-200">🎓 College</span>'
+                                                ? '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">School</span>'
+                                                : '<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-800 border border-blue-200">College</span>'
                                             }
                                             <span class="px-2 py-0.5 rounded text-[10px] font-bold uppercase bg-purple-50 text-purple-700 border border-purple-200">${escapeHtml(c.plan_tier || 'basic')}</span>
                                         </td>
@@ -3904,6 +7500,8 @@
                                         </td>
                                         <td class="p-3.5 text-slate-500">${formatDateTime(c.created_at)}</td>
                                         <td class="p-3.5 text-right space-x-1">
+                                            <button type="button" onclick="window.KambusAdmin.openEditCampusModal(${Number(c.id)})" class="px-2.5 py-1 bg-slate-100 hover:bg-slate-200 rounded-lg text-[11px] font-bold text-slate-700 transition" title="Edit Campus Settings">Edit</button>
+                                            <button type="button" onclick="window.KambusAdmin.openCollegeLocationModal(${Number(c.id)})" class="px-2.5 py-1 rounded-lg text-[11px] font-bold transition ${collegeCoords(c) ? "bg-slate-100 hover:bg-slate-200 text-slate-700" : "bg-amber-50 text-amber-800 border border-amber-200"}" title="Place this campus on the map">${collegeCoords(c) ? "Location" : "Set location"}</button>
                                             <button type="button" onclick="window.KambusAdmin.openAddAdminForCampus(${Number(c.id)})" class="px-2.5 py-1 bg-emerald-50 text-emerald-700 hover:bg-emerald-600 hover:text-white rounded-lg text-[11px] font-bold border border-emerald-200 transition" title="Add Admin for this campus">+ Admin</button>
                                             <button type="button" onclick="window.KambusAdmin.toggleCampusStatus(${Number(c.id)}, ${Boolean(c.is_active)})" class="px-2.5 py-1 bg-slate-100 hover:bg-danger hover:text-white rounded-lg text-[11px] font-bold text-slate-700 transition">${c.is_active ? "Deactivate" : "Activate"}</button>
                                         </td>
@@ -4009,6 +7607,83 @@
         }
     }
 
+    function openEditCampusModal(campusId) {
+        const campus = cachedCampuses.find(c => c.id === campusId);
+        if (!campus) return;
+
+        const errDiv = document.getElementById("editCampusError");
+        if (errDiv) {
+            errDiv.classList.add("hidden");
+            errDiv.textContent = "";
+        }
+
+        document.getElementById("editCampusId").value = campus.id;
+        document.getElementById("editCampusSlug").textContent = `Code: ${campus.slug} (ID: ${campus.id})`;
+        document.getElementById("editCampusName").value = campus.name || "";
+        document.getElementById("editCampusPlanTier").value = (campus.plan_tier || "basic").toLowerCase();
+        document.getElementById("editCampusType").value = (campus.campus_type || campus.type || "college").toLowerCase();
+        document.getElementById("editCampusLogo").value = campus.logo_url || "";
+
+        document.getElementById("editCampusModal")?.classList.remove("hidden");
+    }
+
+    async function submitEditCampus(event) {
+        event.preventDefault();
+        const form = event.target;
+        const campusId = form.campus_id.value;
+        const name = form.name.value.trim();
+        const plan_tier = form.plan_tier.value;
+        const campus_type = form.campus_type.value;
+        const logo_url = form.logo_url.value.trim() || null;
+        const errDiv = document.getElementById("editCampusError");
+        const submitBtn = document.getElementById("btnSubmitEditCampus");
+
+        if (!name) {
+            if (errDiv) {
+                errDiv.textContent = "Campus name cannot be empty.";
+                errDiv.classList.remove("hidden");
+            }
+            return;
+        }
+
+        try {
+            if (submitBtn) {
+                submitBtn.disabled = true;
+                submitBtn.textContent = "Saving...";
+            }
+            if (errDiv) errDiv.classList.add("hidden");
+
+            await apiRequest(`/super-admin/campuses/${campusId}`, {
+                method: "PATCH",
+                body: {
+                    name,
+                    plan_tier,
+                    campus_type,
+                    type: campus_type,
+                    logo_url
+                }
+            });
+
+            showToast("success", "Campus Updated", `Campus "${name}" properties updated successfully.`);
+            document.getElementById("editCampusModal")?.classList.add("hidden");
+            await loadCampuses();
+            if (getSelectedCampusId() === parseInt(campusId, 10)) {
+                await loadAdminCampusEntitlements(parseInt(campusId, 10));
+            }
+        } catch (e) {
+            if (errDiv) {
+                errDiv.textContent = e.message || "Failed to update campus.";
+                errDiv.classList.remove("hidden");
+            }
+            showToast("error", "Update Failed", e.message);
+        } finally {
+            if (submitBtn) {
+                submitBtn.disabled = false;
+                submitBtn.textContent = "Save Changes";
+            }
+        }
+    }
+
     async function toggleCampusStatus(campusId, isCurrentlyActive) {
         const target = cachedCampuses.find(c => c.id === campusId);
         const name = target ? target.name : `Campus ${campusId}`;
@@ -4051,11 +7726,11 @@
                 } catch (_) {}
             }
 
-            const data = await apiRequest("/admin/admins");
+            const data = await loadList(container, "/admin/admins", null, loadAdmins);
             cachedAdmins = Array.isArray(data) ? data : [];
 
             if (cachedAdmins.length === 0) {
-                container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400 bg-white border border-slate-200/90 rounded">No admins yet. Use Add Admin to create one.</div>`;
+                container.innerHTML = `<div class="kx-empty-card text-xs text-slate-400">No admins yet. Use Add Admin to create one.</div>`;
                 return;
             }
 
@@ -4276,6 +7951,225 @@
     }
 
     // =========================================================================
+    // ACTIVE SESSIONS & FORCE LOGOUT
+    // =========================================================================
+
+    let _allSessionsData = [];
+    let _activeSessionRoleFilter = "all";
+    let _sessionSearchQuery = "";
+
+    async function loadSessions() {
+        const container = document.getElementById("sessionsListContainer");
+        if (!container) return;
+
+        try {
+            const sessions = await loadList(container, "/admin/sessions", `<div class="p-8 text-center text-xs text-ink-muted">Loading active sessions...</div>`, loadSessions);
+            _allSessionsData = Array.isArray(sessions) ? sessions : [];
+            updateSessionCounts();
+            renderSessionsList();
+        } catch (e) {
+            container.innerHTML = `<div class="p-4 text-xs text-red-500">${escapeHtml(e.message)}</div>`;
+        }
+    }
+
+    function updateSessionCounts() {
+        const total = _allSessionsData.length;
+        const students = _allSessionsData.filter(s => s.role === "student").length;
+        const drivers = _allSessionsData.filter(s => s.role === "driver").length;
+        const admins = _allSessionsData.filter(s => s.role === "admin" || s.role === "super_admin").length;
+        const parents = _allSessionsData.filter(s => s.role === "parent").length;
+
+        const elAll = document.getElementById("sessionsCountAll");
+        const elStu = document.getElementById("sessionsCountStudent");
+        const elDrv = document.getElementById("sessionsCountDriver");
+        const elAdm = document.getElementById("sessionsCountAdmin");
+        const elPar = document.getElementById("sessionsCountParent");
+
+        if (elAll) elAll.textContent = total;
+        if (elStu) elStu.textContent = students;
+        if (elDrv) elDrv.textContent = drivers;
+        if (elAdm) elAdm.textContent = admins;
+        if (elPar) elPar.textContent = parents;
+    }
+
+    function filterSessionsByRole(role) {
+        _activeSessionRoleFilter = role;
+        const tabs = document.querySelectorAll("#sessionsRoleFilterTabs .session-tab-btn");
+        tabs.forEach(btn => {
+            const tabRole = btn.getAttribute("data-role-filter");
+            if (tabRole === role) {
+                btn.className = "session-tab-btn active px-3 py-1.5 text-xs font-semibold rounded-full bg-navy text-white transition flex items-center gap-1.5";
+                const countSpan = btn.querySelector("span:last-child");
+                if (countSpan) countSpan.className = "px-1.5 py-0.2 rounded-full text-[10px] bg-white/20 text-white";
+            } else {
+                btn.className = "session-tab-btn px-3 py-1.5 text-xs font-semibold rounded-full bg-slate-100 hover:bg-slate-200 text-slate-700 transition flex items-center gap-1.5";
+                const countSpan = btn.querySelector("span:last-child");
+                if (countSpan) countSpan.className = "px-1.5 py-0.2 rounded-full text-[10px] bg-slate-200 text-slate-700";
+            }
+        });
+        renderSessionsList();
+    }
+
+    function filterSessionsSearch(query) {
+        _sessionSearchQuery = (query || "").trim().toLowerCase();
+        renderSessionsList();
+    }
+
+    function renderSessionsList() {
+        const container = document.getElementById("sessionsListContainer");
+        if (!container) return;
+
+        let filtered = _allSessionsData;
+
+        // Role filter
+        if (_activeSessionRoleFilter === "student") {
+            filtered = filtered.filter(s => s.role === "student");
+        } else if (_activeSessionRoleFilter === "driver") {
+            filtered = filtered.filter(s => s.role === "driver");
+        } else if (_activeSessionRoleFilter === "admin") {
+            filtered = filtered.filter(s => s.role === "admin" || s.role === "super_admin");
+        } else if (_activeSessionRoleFilter === "parent") {
+            filtered = filtered.filter(s => s.role === "parent");
+        }
+
+        // Text search filter
+        if (_sessionSearchQuery) {
+            filtered = filtered.filter(s => {
+                const searchCorpus = [
+                    s.name || "",
+                    String(s.user_id || ""),
+                    s.role || "",
+                    s.roll_number || "",
+                    s.driver_code || "",
+                    s.department || "",
+                    s.bus_number || "",
+                    s.phone || "",
+                    s.login_id || "",
+                    s.campus_name || "",
+                    s.session_id || ""
+                ].join(" ").toLowerCase();
+                return searchCorpus.includes(_sessionSearchQuery);
+            });
+        }
+
+        if (filtered.length === 0) {
+            container.innerHTML = `<div class="kx-empty-card text-xs text-slate-400">No active sessions matching criteria.</div>`;
+            return;
+        }
+
+        container.innerHTML = `
+            <div class="bg-white border border-slate-200/90 rounded overflow-hidden shadow-xs">
+                <div class="overflow-x-auto">
+                    <table class="w-full text-left text-xs border-collapse">
+                        <thead class="bg-slate-50 border-b border-slate-200/80 text-[11px] font-black text-slate-500 uppercase tracking-wider">
+                            <tr>
+                                <th class="p-3.5">User</th>
+                                <th class="p-3.5">Role</th>
+                                <th class="p-3.5">Campus / Bus</th>
+                                <th class="p-3.5">Status</th>
+                                <th class="p-3.5">Session ID</th>
+                                <th class="p-3.5">Last Login</th>
+                                <th class="p-3.5 text-right">Actions</th>
+                            </tr>
+                        </thead>
+                        <tbody class="divide-y divide-slate-100">
+                            ${filtered.map(s => {
+                                let roleBadge = "";
+                                let detailsSubtext = "";
+
+                                if (s.role === "driver") {
+                                    roleBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-50 text-amber-800 border border-amber-200">Driver</span>`;
+                                    detailsSubtext = `Code: ${escapeHtml(s.driver_code || "-")}${s.bus_number ? ` • Bus: ${escapeHtml(s.bus_number)}` : ""}`;
+                                } else if (s.role === "student") {
+                                    roleBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-50 text-emerald-800 border border-emerald-200">Student</span>`;
+                                    detailsSubtext = `Roll: ${escapeHtml(s.roll_number || "-")}${s.department ? ` • ${escapeHtml(s.department)}` : ""}`;
+                                } else if (s.role === "parent") {
+                                    roleBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-indigo-50 text-indigo-800 border border-indigo-200">Parent</span>`;
+                                    detailsSubtext = `Phone: ${escapeHtml(s.phone || "-")}${s.login_id ? ` • ID: ${escapeHtml(s.login_id)}` : ""}`;
+                                } else if (s.role === "super_admin") {
+                                    roleBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-purple-50 text-purple-800 border border-purple-200">Super Admin</span>`;
+                                    detailsSubtext = `Platform Operations`;
+                                } else {
+                                    roleBadge = `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-blue-50 text-blue-800 border border-blue-200">Campus Admin</span>`;
+                                    detailsSubtext = `Admin ID: ${escapeHtml(String(s.user_id))}`;
+                                }
+
+                                const campusLabel = s.campus_name || (s.campus_id ? `Campus ${s.campus_id}` : 'Platform');
+                                const formattedTime = s.last_login_at ? parseServerTime(s.last_login_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : 'Recent';
+                                const sessionDisplay = s.session_id ? (s.session_id.substring(0, 8) + '...') : '-';
+
+                                const liveBadge = s.is_online
+                                    ? `<span class="inline-flex items-center gap-1.5 text-[11px] font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 px-2 py-0.5 rounded-full" title="Active WebSocket Connection">
+                                         <span class="w-2 h-2 rounded-full bg-emerald-500 animate-pulse"></span>
+                                         <span>Online</span>
+                                       </span>`
+                                    : `<span class="inline-flex items-center gap-1.5 text-[11px] text-slate-500 bg-slate-100 border border-slate-200 px-2 py-0.5 rounded-full" title="No Active WebSocket Connected">
+                                         <span class="w-2 h-2 rounded-full bg-slate-400"></span>
+                                         <span>Offline</span>
+                                       </span>`;
+
+                                return `
+                                <tr class="hover:bg-slate-50/80 transition" id="session-row-${escapeHtml(String(s.user_id))}">
+                                    <td class="p-3.5">
+                                        <div class="font-bold text-slate-900">${escapeHtml(s.name)}</div>
+                                        <div class="text-[11px] text-slate-500 font-mono mt-0.5">${detailsSubtext}</div>
+                                    </td>
+                                    <td class="p-3.5">${roleBadge}</td>
+                                    <td class="p-3.5">
+                                        <div class="flex items-center gap-1.5 flex-wrap">
+                                            <span class="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200">${escapeHtml(campusLabel)}</span>
+                                            ${s.bus_number ? `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-teal-50 text-teal-800 border border-teal-200">Bus ${escapeHtml(s.bus_number)}</span>` : ""}
+                                        </div>
+                                    </td>
+                                    <td class="p-3.5">${liveBadge}</td>
+                                    <td class="p-3.5 font-mono text-[11px] text-slate-600" title="${escapeHtml(s.session_id || '')}">
+                                        <code>${escapeHtml(sessionDisplay)}</code>
+                                    </td>
+                                    <td class="p-3.5 text-slate-600">${escapeHtml(formattedTime)}</td>
+                                    <td class="p-3.5 text-right">
+                                        <button type="button" onclick="window.KambusAdmin.forceLogoutSession('${escapeHtml(s.role)}', ${Number(s.user_id)})"
+                                            class="px-2.5 py-1 bg-red-50 hover:bg-red-100 text-red-700 font-semibold text-[11px] rounded border border-red-200 transition flex items-center gap-1 ml-auto">
+                                            <svg class="w-3.5 h-3.5" aria-hidden="true"><use href="icons.svg#icon-logout"/></svg>
+                                            <span>Sign out</span>
+                                        </button>
+                                    </td>
+                                </tr>
+                                `;
+                            }).join("")}
+                        </tbody>
+                    </table>
+                </div>
+            </div>
+        `;
+    }
+
+    async function forceLogoutSession(role, userId) {
+        const message = "Are you sure you want to force log out this user? Their active session will be invalidated immediately.";
+        const confirmed = (typeof KambusNotify !== "undefined" && typeof KambusNotify.confirm === "function")
+            ? await KambusNotify.confirm({
+                title: "Force Log Out",
+                message,
+                confirmText: "Confirm",
+                cancelText: "Cancel",
+                danger: true
+            })
+            : await confirm(message);
+        if (!confirmed) {
+            return;
+        }
+
+        try {
+            await apiRequest(`/admin/sessions/${encodeURIComponent(role)}/${encodeURIComponent(userId)}/force-logout`, {
+                method: "POST"
+            });
+            showToast("success", "Session Terminated", `Successfully forced logout for ${role}.`);
+            await loadSessions();
+        } catch (e) {
+            showToast("error", "Logout Failed", e.message);
+        }
+    }
+
+    // =========================================================================
     // INITIALIZATION ON DOM READY
     // =========================================================================
 
@@ -4283,9 +8177,26 @@
         if (!checkAuth()) return;
 
         setupSuperAdminNav();
+        // Features decide which sections exist, so preload right after them.
+        loadAdminCampusEntitlements().finally(() => schedulePreload(150));
         initSuperAdminCampusSelector();
         initAdminWebSocket();
         showSection("dashboard");
+
+        // Live Entitlements auto-refresh on foreground / interval (mitigation for tier upgrades)
+        document.addEventListener("visibilitychange", () => {
+            if (document.visibilityState === "visible") {
+                loadAdminCampusEntitlements();
+                // Reconnect at once instead of waiting out the retry delay.
+                if (!adminSocket) initAdminWebSocket();
+            }
+        });
+        window.addEventListener("focus", () => {
+            loadAdminCampusEntitlements();
+        });
+        setInterval(() => {
+            loadAdminCampusEntitlements();
+        }, 60000);
 
         // Preload super admin campuses & wire slug listener
         if (isSuperAdmin()) {
@@ -4294,6 +8205,7 @@
             apiRequest("/admin/campuses").then(campuses => {
                 if (Array.isArray(campuses)) {
                     cachedCampuses = campuses;
+                    refreshCollegeLocation();
                     const payload = getJwtPayload();
                     const adminCampusId = payload ? payload.campus_id : 1;
                     const myCampus = campuses.find(c => c.id === adminCampusId);
@@ -4329,19 +8241,86 @@
         loadRoutesDropdown();
         loadStopsDropdown();
 
+        // Auto refresh stats and operational screens
         setInterval(() => {
-            if (activeSection === "dashboard") loadDashboard();
-            if (activeSection === "alerts") loadAlerts();
-            if (activeSection === "today-operations") loadTodayOperations();
-        }, 10000);
+            if (activeSection === "dashboard") loadDashboard(true);
+            // Ask again, but redraw only when something changed
+            if (activeSection === "alerts") cachedGet("/admin/alerts", loadAlerts).catch(() => {});
+            if (activeSection === "today-operations") cachedGet("/admin/today-operations", loadTodayOperations).catch(() => {});
+        }, 3000);
     });
 
     let cachedMessages = [];
 
+    function groupRequestCard(request) {
+        const waiting = request.status === "open" || request.status === "expired";
+        const label = { open: "Waiting", expired: "Not answered in time", accepted: request.kind === "complaint" ? "Action taken" : "Accepted", declined: "Declined" }[request.status] || request.status;
+        const count = (request.students || []).length;
+        const id = Number(request.id);
+        return `
+            <div class="kx-card p-4 space-y-2 text-xs">
+                <div class="flex items-center gap-2 flex-wrap">
+                    <span class="text-sm font-bold text-navy">${count} student${count === 1 ? "" : "s"}</span>
+                    <span class="text-ink-muted">${escapeHtml(request.author_name ? `sent by ${request.author_name}` : "")}</span>
+                    <span class="px-2 py-0.5 rounded text-[10px] font-bold ${waiting ? "bg-amber-100 text-amber-800" : "bg-slate-200 text-slate-600"}">${escapeHtml(label)}</span>
+                    <span class="text-ink-muted ml-auto">${escapeHtml(request.created_at ? parseServerTime(request.created_at).toLocaleDateString([], { dateStyle: "medium" }) : "")}</span>
+                </div>
+                ${request.about ? `<p class="text-sm font-semibold text-navy">${escapeHtml(request.about)}</p>` : ""}
+                <p class="text-sm text-slate-800 whitespace-pre-wrap break-words">${escapeHtml(request.message)}</p>
+                <details class="text-slate-600"><summary class="font-semibold cursor-pointer">Who is in the group?</summary><ul class="mt-1 space-y-1">${(request.students || []).map(s =>
+                    `<li>${escapeHtml(s.name || "Student")} (${escapeHtml(s.roll_number || "-")})${s.phone ? ` · ${escapeHtml(s.phone)}` : ""}</li>`).join("")}</ul></details>
+                ${request.reply ? `<p class="p-3 rounded-lg bg-teal-50 text-slate-800 whitespace-pre-wrap break-words"><b>Your answer:</b> ${escapeHtml(request.reply)}</p>` : ""}
+                ${waiting ? `
+                    <label for="groupReply-${id}" class="block font-semibold text-navy">Answer to all of them</label>
+                    <textarea id="groupReply-${id}" rows="2" maxlength="500" placeholder="Needed when you decline" class="w-full p-2.5 border border-line rounded"></textarea>
+                    <div class="flex gap-2">
+                        <button type="button" onclick="window.KambusAdmin.answerGroupRequest(${id}, true, this)" class="flex-1 py-2.5 bg-brand text-white font-semibold rounded">${request.kind === "complaint" ? "Action taken" : "Accept"}</button>
+                        <button type="button" onclick="window.KambusAdmin.answerGroupRequest(${id}, false, this)" class="flex-1 py-2.5 bg-white text-danger border border-danger/20 font-semibold rounded">Decline</button>
+                    </div>` : ""}
+            </div>`;
+    }
+
+    // Requests stand in Messages, complaints in Complaints.
+    async function loadGroupRequests(kind) {
+        const container = document.getElementById(kind === "complaint" ? "groupComplaintsList" : "groupRequestsList");
+        if (!container || !hasAdminEntitlement("student_to_admin_query")) {
+            container?.parentElement.classList.add("hidden");
+            return;
+        }
+        container.parentElement.classList.remove("hidden");
+        try {
+            const data = await loadList(container, "/admin/group-requests", `<p class="text-xs text-slate-400">Loading…</p>`, () => loadGroupRequests(kind));
+            container.innerHTML = (data.group_requests || []).filter(request => request.kind === kind).map(groupRequestCard).join("") ||
+                `<div class="kx-empty-card text-xs text-slate-400">No group ${kind}s.</div>`;
+        } catch (error) {
+            container.innerHTML = `<p class="text-xs text-red-500">${escapeHtml(error.message)}</p>`;
+        }
+    }
+
+    async function answerGroupRequest(requestId, accepted, button) {
+        const field = document.getElementById(`groupReply-${requestId}`);
+        const reply = field ? field.value.trim() : "";
+        if (!accepted && !reply) {
+            showToast("warning", "Say why", "Please write a short reason for the students.");
+            field?.focus();
+            return;
+        }
+        button.disabled = true;
+        try {
+            const res = await apiRequest(`/admin/group-requests/${requestId}/answer`, { method: "POST", body: JSON.stringify({ accepted, reply: reply || null }) });
+            showToast("success", "Answer sent", res.message);
+            loadGroupRequests("request");
+            loadGroupRequests("complaint");
+        } catch (error) {
+            button.disabled = false;
+            showToast("error", "Couldn’t send the answer", error.message);
+        }
+    }
+
     async function loadMessages() {
+        loadGroupRequests("request");
         const container = document.getElementById("messagesList");
         if (!container) return;
-        container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400">Loading messages...</div>`;
 
         try {
             const catFilter = document.getElementById("messageFilterCategory")?.value || "";
@@ -4352,7 +8331,7 @@
             if (statusFilter) queryParams.push(`status=${encodeURIComponent(statusFilter)}`);
             const qs = queryParams.length ? `?${queryParams.join("&")}` : "";
 
-            const data = await apiRequest(`/admin/messages${qs}`);
+            const data = await loadList(container, `/admin/messages${qs}`, `<div class="p-8 text-center text-xs text-slate-400">Loading messages...</div>`, loadMessages);
             cachedMessages = data.messages || [];
 
             const statTotal = document.getElementById("messagesStatTotal");
@@ -4364,38 +8343,72 @@
             if (statBusRelated) statBusRelated.textContent = cachedMessages.filter(m => m.category === "bus-related").length;
 
             if (cachedMessages.length === 0) {
-                container.innerHTML = `<div class="p-8 text-center text-xs text-slate-400 bg-white border border-slate-200/90 rounded">No student messages found.</div>`;
+                container.innerHTML = `<div class="kx-empty-card text-xs text-slate-400">No student messages found.</div>`;
                 return;
             }
 
             container.innerHTML = cachedMessages.map(m => {
                 const isUnread = m.status === "unread";
+                const isReplied = m.status === "replied" || !!m.reply;
                 const catBadge = m.category === "bus-related"
                     ? `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-sky-100 text-sky-800 border border-sky-200">Bus-Related</span>`
                     : `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-slate-100 text-slate-700 border border-slate-200">General</span>`;
-                const statusBadge = isUnread
-                    ? `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">Unread</span>`
-                    : `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">Read</span>`;
+                const statusBadge = isReplied
+                    ? `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-teal-100 text-teal-800 border border-teal-200">Replied</span>`
+                    : (isUnread
+                        ? `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-amber-100 text-amber-800 border border-amber-200">Unread</span>`
+                        : `<span class="px-2 py-0.5 rounded text-[10px] font-bold bg-emerald-100 text-emerald-800 border border-emerald-200">Read</span>`);
 
-                const dateStr = m.created_at ? new Date(m.created_at).toLocaleString() : "-";
+                const dateStr = m.created_at ? parseServerTime(m.created_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "-";
+                const replyDateStr = m.replied_at ? parseServerTime(m.replied_at).toLocaleString([], { dateStyle: "medium", timeStyle: "short" }) : "";
 
                 return `
-                    <div class="bg-surface border ${isUnread ? 'border-amber-300 shadow-xs' : 'border-line'} rounded p-4 flex flex-col sm:flex-row sm:items-start justify-between gap-3">
-                        <div class="space-y-1.5 flex-1 min-w-0">
-                            <div class="flex items-center gap-2 flex-wrap">
-                                <span class="text-xs font-bold text-navy">${escapeHtml(m.student_name)}</span>
-                                <span class="text-[11px] text-ink-muted">(${escapeHtml(m.student_roll_number || 'No roll')})</span>
-                                ${catBadge}
-                                ${statusBadge}
-                                <span class="text-[10px] text-ink-muted ml-auto sm:ml-0">${escapeHtml(dateStr)}</span>
+                    <div class="kx-card p-4 flex flex-col gap-3 ${isUnread ? 'border-amber-300' : ''}">
+                        <div class="flex flex-col sm:flex-row sm:items-start justify-between gap-3">
+                            <div class="space-y-1.5 flex-1 min-w-0">
+                                <div class="flex items-center gap-2 flex-wrap">
+                                    <span class="text-xs font-bold text-navy">${escapeHtml(m.student_name)}</span>
+                                    <span class="text-[11px] text-ink-muted">(${escapeHtml(m.student_roll_number || 'No roll')})</span>
+                                    ${catBadge}
+                                    ${statusBadge}
+                                    <span class="text-[10px] text-ink-muted ml-auto sm:ml-0">${escapeHtml(dateStr)}</span>
+                                </div>
+                                <p class="text-xs text-slate-800 whitespace-pre-wrap break-words leading-relaxed">${escapeHtml(m.message)}</p>
                             </div>
-                            <p class="text-xs text-slate-800 whitespace-pre-wrap break-words leading-relaxed">${escapeHtml(m.message)}</p>
+                            <div class="flex items-center gap-2 shrink-0 self-start sm:self-center">
+                                ${isUnread ? `
+                                    <button type="button" onclick="window.KambusAdmin.markMessageRead(${idArg(m.id)})" class="px-3 py-1.5 bg-slate-100 hover:bg-slate-200 text-slate-700 text-xs font-semibold rounded transition">
+                                        Mark Read
+                                    </button>
+                                ` : ''}
+                                <button type="button" onclick="window.KambusAdmin.toggleReplyForm(${idArg(m.id)})" class="px-3 py-1.5 bg-brand hover:bg-brand/90 text-white text-xs font-semibold rounded transition">
+                                    ${m.reply ? 'Edit Reply' : 'Reply'}
+                                </button>
+                            </div>
                         </div>
-                        ${isUnread ? `
-                            <button type="button" onclick="window.KambusAdmin.markMessageRead(${m.id})" class="px-3 py-1.5 bg-brand hover:bg-brand/90 text-white text-xs font-semibold rounded shrink-0 self-start sm:self-center transition">
-                                Mark as Read
-                            </button>
+
+                        ${m.reply ? `
+                            <div class="mt-1 p-3 rounded-lg bg-teal-50/70 border border-teal-200/60 text-xs">
+                                <div class="flex items-center gap-1.5 font-bold text-teal-900 mb-1">
+                                    <span class="inline-block w-2 h-2 rounded-full bg-teal-500"></span>
+                                    <span>${escapeHtml(m.admin_name || 'Admin')} Reply</span>
+                                    ${replyDateStr ? `<span class="text-[10px] font-normal text-slate-500 ml-auto">${escapeHtml(replyDateStr)}</span>` : ''}
+                                </div>
+                                <p class="text-slate-800 whitespace-pre-wrap break-words leading-relaxed">${escapeHtml(m.reply)}</p>
+                            </div>
                         ` : ''}
+
+                        <div id="replyForm-${escapeHtml(m.id)}" class="hidden mt-2 p-4 bg-white border-2 border-brand/20 rounded-xl space-y-3 shadow-lg">
+                            <div class="flex items-center justify-between mb-1">
+                                <label for="replyInput-${escapeHtml(m.id)}" class="block text-xs font-bold text-navy uppercase tracking-wider">Reply to ${escapeHtml(m.student_name)}</label>
+                                <button type="button" onclick="window.KambusAdmin.toggleReplyForm(${idArg(m.id)})" class="text-ink-muted hover:text-ink text-xs">Close</button>
+                            </div>
+                            <textarea id="replyInput-${escapeHtml(m.id)}" rows="4" class="w-full p-3 text-xs border border-slate-200 rounded-lg focus:border-brand focus:outline-none resize-none bg-slate-50" placeholder="Type your reply to the student...">${escapeHtml(m.reply || '')}</textarea>
+                            <div class="flex items-center justify-end gap-2 pt-1 border-t border-slate-100">
+                                <button type="button" onclick="window.KambusAdmin.toggleReplyForm(${idArg(m.id)})" class="px-4 py-2 text-xs font-semibold text-slate-600 bg-slate-100 hover:bg-slate-200 rounded-lg transition">Cancel</button>
+                                <button type="button" onclick="window.KambusAdmin.submitMessageReply(${idArg(m.id)})" class="px-4 py-2 bg-brand text-white text-xs font-bold rounded-lg hover:bg-brandDark transition shadow-sm">Send Reply</button>
+                            </div>
+                        </div>
                     </div>
                 `;
             }).join("");
@@ -4413,7 +8426,97 @@
         }
     }
 
+    function toggleReplyForm(messageId) {
+        const form = document.getElementById(`replyForm-${messageId}`);
+        if (!form) return;
+        form.classList.toggle("hidden");
+        if (!form.classList.contains("hidden")) {
+            const input = document.getElementById(`replyInput-${messageId}`);
+            if (input) input.focus();
+        }
+    }
+
+    async function submitMessageReply(messageId) {
+        const input = document.getElementById(`replyInput-${messageId}`);
+        const reply = input ? input.value.trim() : "";
+        if (!reply) {
+            alert("Please type a reply before sending.");
+            return;
+        }
+        try {
+            await apiRequest(`/admin/messages/${messageId}/reply`, {
+                method: "POST",
+                body: JSON.stringify({ reply })
+            });
+            loadMessages();
+        } catch (e) {
+            alert(`Failed to send reply: ${e.message}`);
+        }
+    }
+
+    // =========================================================================
+    // GLOBAL MODAL & DRAWER DISMISS LISTENERS (FIX-2)
+    // =========================================================================
+    const activeModalStack = [];
+
+    document.addEventListener("keydown", (e) => {
+        if (e.key === "Escape" || e.key === "Esc") {
+            const visibleFromStack = activeModalStack.filter(m => !m.classList.contains("hidden") && document.body.contains(m));
+            const openModals = visibleFromStack.length > 0 ? visibleFromStack : Array.from(document.querySelectorAll('[data-modal="true"]:not(.hidden)'));
+            if (openModals.length > 0) {
+                // Close only the topmost open modal (last opened)
+                const topmost = openModals[openModals.length - 1];
+                const hasCloseBtn = topmost.querySelector('button, [onclick*="hidden"], .close, [aria-label*="Close"]');
+                if (hasCloseBtn) {
+                    topmost.classList.add("hidden");
+                    const idx = activeModalStack.indexOf(topmost);
+                    if (idx !== -1) activeModalStack.splice(idx, 1);
+                    unlockScroll();
+                }
+            } else if (document.getElementById("adminSidebar")?.classList.contains("open")) {
+                closeMobileSidebar();
+            }
+        }
+    });
+
+    document.addEventListener("click", (e) => {
+        // Backdrop click on genuine modal overlay with close button
+        if (e.target && e.target.matches && e.target.matches('[data-modal="true"]')) {
+            const hasCloseBtn = e.target.querySelector('button, [onclick*="hidden"], .close, [aria-label*="Close"]');
+            if (hasCloseBtn) {
+                e.target.classList.add("hidden");
+                const idx = activeModalStack.indexOf(e.target);
+                if (idx !== -1) activeModalStack.splice(idx, 1);
+                unlockScroll();
+            }
+        }
+        // Sync scroll lock with active modals on any button/interactive click
+        setTimeout(() => {
+            document.querySelectorAll('[data-modal="true"]:not(.hidden)').forEach(m => {
+                if (!activeModalStack.includes(m)) activeModalStack.push(m);
+            });
+            for (let i = activeModalStack.length - 1; i >= 0; i--) {
+                if (activeModalStack[i].classList.contains("hidden")) {
+                    activeModalStack.splice(i, 1);
+                }
+            }
+            const hasOpenModal = document.querySelector('[data-modal="true"]:not(.hidden)');
+            const sidebarOpen = document.getElementById("adminSidebar")?.classList.contains("open");
+            if (hasOpenModal || sidebarOpen) {
+                lockScroll();
+            } else {
+                unlockScroll();
+            }
+        }, 15);
+    });
+
     window.KambusAdmin = {
+        openCollegeLocationModal,
+        closeCollegeLocationModal,
+        searchCollegePlace,
+        saveCollegeLocation,
+        lockScroll,
+        unlockScroll,
         showSection,
         toggleMobileSidebar,
         closeMobileSidebar,
@@ -4424,10 +8527,14 @@
         handleAdminLogout,
         openAddBusModal,
         openBusModal,
+        replaceCurrentBus,
         submitUpdateBusGeneralProps,
         deleteBus,
         submitAddBus,
-        openAddDriverModal: () => document.getElementById("addDriverModal")?.classList.remove("hidden"),
+        openAddDriverModal: () => {
+            lockScroll();
+            document.getElementById("addDriverModal")?.classList.remove("hidden");
+        },
         openDriverModal,
         openEditDriverModal,
         deleteDriver,
@@ -4436,14 +8543,26 @@
         loadStudents,
         openAddStudentModal,
         openAssignStudentModal,
+        openNormalizeStopModal,
+        revertStudentToOriginal,
+        onAssignBusChanged,
         submitAssignStudent,
         openEditStudentModal,
         submitEditStudent,
         deleteStudent,
+        reactivateStudent,
+        permanentlyDeleteStudent,
         submitAddStudent,
+        toggleStudentSelect,
+        toggleSelectAllStudents,
+        clearStudentSelection,
+        openBulkAssignBusModal,
+        submitBulkAssignBus,
         loadParents,
         openAddParentModal,
         submitAddParent,
+        openEditParentModal,
+        submitEditParent,
         openLinkChildModal,
         onSearchLinkStudents,
         selectLinkStudent,
@@ -4466,6 +8585,10 @@
         approveTemporaryStopRequest,
         rejectTemporaryStopRequest,
         deleteTemporaryStopChange,
+        loadPermanentStopRequests,
+        filterPermanentStopRequests,
+        approvePermanentStopRequest,
+        rejectPermanentStopRequest,
         openAddAdminModal,
         submitAddAdmin,
         toggleAdminStatus,
@@ -4473,6 +8596,8 @@
         submitResetAdminPassword,
         loadCampuses,
         openCreateCampusModal,
+        openEditCampusModal,
+        submitEditCampus,
         handleNewCampusTypeChange,
         submitCreateCampus,
         toggleCampusStatus,
@@ -4480,6 +8605,8 @@
         openAllotAdminModal,
         submitAllotAdminCampus,
         submitAddRoute,
+        openEditRouteModal,
+        submitEditRoute,
         deleteRoute,
         reorderRouteStop,
         previewRouteRoadMap,
@@ -4489,12 +8616,93 @@
         calculateAffectedStudents,
         submitBroadcastAnnouncement,
         cancelAdminBusChange,
+        openRouteChangeModal,
+        submitRouteChange,
+        cancelRouteChange,
+        answerGroupRequest,
         acknowledgeAlert,
+        resolveBreakdownIncident,
+        dispatchReplacementForBreakdown,
         executeGlobalSearch,
         loadMessages,
         markMessageRead,
+        toggleReplyForm,
+        submitMessageReply,
         handleCampusContextChange,
-        initSuperAdminCampusSelector
+        initSuperAdminCampusSelector,
+        loadSessions,
+        forceLogoutSession,
+        filterSessionsByRole,
+        filterSessionsSearch,
+        // Voice assistant drawer
+        openAiAssistantDrawer,
+        closeAiAssistantDrawer,
+        toggleAiAssistantDrawer,
+        askAiPreset,
+        apiRequest,
+        askAi: (question, skill) => handleAiQuerySubmission(question, false, skill),
+        handleAiTextSubmit,
+        toggleListeningAi,
+        stopListeningAi,
+        toggleAiSpeechMute,
+        setAiLanguage,
+        repeatAiSpeech,
+        confirmAiAction,
+        cancelAiAction,
+        loadSpeedAlerts,
+        acknowledgeSpeedAlert,
+        showSetSpeedLimitModal,
+        saveSpeedLimit,
+        loadAnalytics,
+        loadSOSAlerts,
+        resolveSOSAlert,
+        loadTripReplay,
+        closeQuickForm,
+        showFeeTab,
+        loadFeeSummary,
+        loadFeePlans,
+        showAddFeePlan,
+        editFeePlan,
+        loadFeeRecords,
+        showAssignFee,
+        showBulkAssignFee,
+        recordFeePayment,
+        recordOpenFeePayment,
+        openFeePayment,
+        closeFeePayment,
+        cancelFeeQr,
+        feeQrMissing,
+        editPaymentAccount,
+        openCollegeMoney,
+        closeCollegeMoney,
+        editCollegePayments,
+        enterKambusAmount,
+        recordCollegeTransfer,
+        removeSettlement,
+        waiveFee,
+        editFee,
+        assignFeeTo,
+        assignFeeToOpenStudent,
+        openStudentFees,
+        openFeesFromEdit,
+        closeStudentFees,
+        showStudentsWithoutFee,
+        toggleStudentFeeDate,
+        showComplianceTab,
+        loadComplianceOverview,
+        loadVehicleDocs,
+        showAddVehicleDoc,
+        editVehicleDoc,
+        deleteVehicleDoc,
+        loadDriverDocs,
+        showAddDriverDoc,
+        editDriverDoc,
+        loadChallans,
+        showAddChallan,
+        markChallanPaid,
+        addDocHere,
+        addChallanHere,
+        openTripReplay
     };
 
 })();

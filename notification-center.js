@@ -27,7 +27,7 @@
 
     async function request(path, options = {}) {
 
-        const token = localStorage.getItem("kambus_token");
+        const token = window.KambusAuth.getToken();
 
         if (!token) {
             throw Error("Session expired. Please login again.");
@@ -70,9 +70,12 @@
                 <header>
                     <strong>Notifications</strong>
 
-                    <button id="kambusReadAll" type="button">
-                        Mark all read
-                    </button>
+                    <div style="display:flex;align-items:center;gap:8px;">
+                        <button id="kambusReadAll" type="button">
+                            Mark all read
+                        </button>
+                        <button id="kambusNotifClose" type="button" aria-label="Close notifications" style="background:#EEF2F2;border:none;width:36px;height:36px;border-radius:50%;display:flex;align-items:center;justify-content:center;cursor:pointer;color:#173541;"><svg class="w-4 h-4 shrink-0" aria-hidden="true"><use href="icons.svg#icon-xmark"/></svg></button>
+                    </div>
                 </header>
 
                 <div id="kambusNotificationList" aria-busy="true">
@@ -105,10 +108,37 @@
                 open = !open;
                 panel.hidden = !open;
                 if (open) {
+                    // Sit just under the bell, whatever the header height
+                    const bellBottom = topBell.getBoundingClientRect?.().bottom;
+                    if (bellBottom > 0) {
+                        const top = Math.round(bellBottom + 16);
+                        panel.style.top = `${top}px`;
+                        panel.style.maxHeight = `min(560px, calc(100vh - ${top + 16}px))`;
+                    }
                     await refresh();
                 }
             });
         }
+
+        // Close button (X)
+        const closeBtn = document.getElementById("kambusNotifClose");
+        if (closeBtn && panel) {
+            closeBtn.addEventListener("click", () => {
+                open = false;
+                panel.hidden = true;
+            });
+        }
+
+        // Click-outside-to-close
+        document.addEventListener("click", (e) => {
+            if (!open) return;
+            const panelEl = document.getElementById("kambusNotificationPanel");
+            const bellEl = document.getElementById("notificationBell");
+            if (panelEl && !panelEl.contains(e.target) && bellEl && !bellEl.contains(e.target)) {
+                open = false;
+                panelEl.hidden = true;
+            }
+        }, true);
 
         const readAll = document.getElementById("kambusReadAll");
         if (readAll) {
@@ -171,20 +201,29 @@
 
                 list.innerHTML =
                     data.notifications
-                        .map(n => `
+                        .map(n => {
+                            const isPoll = n.type === "driver_complaint_poll";
+                            const p = n.payload || {};
+                            const driverSuffix = p.driver_name ? ` • Driver: ${escape(p.driver_name)}` : "";
+                            const busSuffix = (p.bus || p.bus_number) ? ` • Bus ${escape(p.bus || p.bus_number)}` : "";
+                            const fallbackText = "Driver complaint, tap to review";
+                            const text = String(n.message || (isPoll ? fallbackText : "")).replace(/^(\w*\d\w*) has /, "Bus $1 has ");
+                            return `
                             <button
                                 class="kambus-notification-item ${
                                     n.is_read ? "" : "is-unread"
                                 }"
                                 data-id="${n.id}"
+                                data-type="${escape(n.type || "")}"
+                                data-payload="${escape(JSON.stringify(n.payload || {}))}"
                             >
 
                                 <strong>
-                                    ${escape(n.title)}
+                                    ${escape(n.title || (isPoll ? "Driver Complaint Verification" : "Notification"))}
                                 </strong>
 
                                 <span>
-                                    ${escape(n.message)}
+                                    ${escape(text)}${driverSuffix}${busSuffix}
                                 </span>
 
                                 <small>
@@ -192,7 +231,8 @@
                                 </small>
 
                             </button>
-                        `)
+                            `;
+                        })
                         .join("");
 
             } else {
@@ -213,13 +253,44 @@
 
                             try {
 
-                                await request(
+                                const markedRead = request(
                                     `/notifications/${item.dataset.id}/read`,
                                     {
                                         method: "PATCH"
                                     }
-                                );
+                                ).catch(() => {});  // the screen opens all the same
 
+                                // For driver complaint polls, open the Yes/No widget
+                                // instead of just marking read and disappearing.
+                                if (item.dataset.type === "driver_complaint_poll") {
+                                    try {
+                                        const payload = JSON.parse(
+                                            item.dataset.payload || "{}"
+                                        );
+                                        if (typeof window.showDriverComplaintAlert === "function") {
+                                            window.showDriverComplaintAlert({
+                                                ...payload,
+                                                notificationId: Number(item.dataset.id),
+                                                complaintId: payload.complaint_id || payload.verification_id,
+                                                message: item.querySelector("span")?.textContent?.trim() || null,
+                                                force: true
+                                            });
+                                        }
+                                    } catch (_) {}
+                                    // Close the notification panel after triggering the poll
+                                    const panel = document.getElementById("kambusNotificationPanel");
+                                    if (panel) panel.hidden = true;
+                                    open = false;
+                                    return;
+                                }
+
+                                if (await openScreen(item.dataset.type, JSON.parse(item.dataset.payload || "{}"))) {
+                                    open = false;
+                                    const panel = document.getElementById("kambusNotificationPanel");
+                                    if (panel) panel.hidden = true;
+                                }
+
+                                await markedRead;
                                 await refresh();
 
                             } catch (error) {}
@@ -228,6 +299,7 @@
                     );
 
                 });
+
 
 
         } catch (error) {
@@ -250,6 +322,26 @@
     }
 
 
+    /** Each page says in kambusOpenNotification which screen belongs to a type. */
+    async function openScreen(type, payload) {
+        try {
+            return Boolean(await window.kambusOpenNotification?.(type, payload || {}));
+        } catch (error) {
+            console.error("Opening a notification failed:", error);
+            return false;
+        }
+    }
+
+
+    /** The notification that was tapped in the phone's own list (MainActivity.kt). */
+    async function openTapped() {
+        const tapped = window.AndroidSession?.takeTappedNotification?.();
+        if (!tapped) return;
+        const payload = JSON.parse(tapped);
+        await openScreen(payload.type, payload);
+    }
+
+
     document.addEventListener(
         "DOMContentLoaded",
         () => {
@@ -257,6 +349,9 @@
             mount();
 
             refresh();
+
+            // After the page's own start, which chooses the first screen.
+            window.setTimeout(openTapped, 0);
 
             window.setInterval(
                 refresh,
@@ -268,7 +363,8 @@
 
 
     window.KambusNotificationCenter = {
-        refresh
+        refresh,
+        openTapped
     };
 
 })();
