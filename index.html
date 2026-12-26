@@ -5,7 +5,7 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
     <title>KAMBUS</title>
     <meta name="theme-color" content="#173541">
-    <meta name="description" content="KAMBUS, live bus tracking for KITSW.">
+    <meta name="description" content="KAMBUS, live bus tracking for your college.">
     <link rel="icon" href="favicon.svg" type="image/svg+xml">
     <link rel="icon" href="favicon.ico" sizes="48x48">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -19,7 +19,7 @@
         body.login-page::after { bottom:-146px; right:-29vw; height:238px; border-radius:50% 50% 0 0; background:radial-gradient(ellipse at 50% 0%, rgba(111,183,204,.34), transparent 60%), linear-gradient(135deg, #174251, #0f2b36); box-shadow:0 -8px 28px rgba(23,53,65,.08); }
         .login-shell { position:relative; z-index:1; width:min(100%, 410px); animation:login-enter 220ms ease-out both; }
         .login-card { position:relative; padding:26px; background:transparent; border:0; border-radius:0; box-shadow:none; }
-        .login-brand { display:flex; align-items:center; justify-content:center; gap:10px; margin-bottom:25px; }.login-crest { width:58px!important; height:58px!important; border-radius:50%; object-fit:cover; box-shadow:0 7px 18px rgba(23,53,65,.16); }.login-wordmark { height:23px!important; }.login-brand > div { gap:0!important; }
+        .login-brand { display:flex; align-items:center; justify-content:center; gap:14px; margin-bottom:25px; }.login-mark { width:52px!important; height:52px!important; border-radius:14px; box-shadow:0 7px 18px rgba(23,53,65,.16); }.login-wordmark { height:23px!important; }.login-brand > div { gap:0!important; }
         .role-tabs { --role-position: 0; position:relative; display:grid; grid-template-columns:repeat(4,1fr); gap:2px; padding:4px; border:1px solid #dce5e8; border-radius:14px; background:#edf2f3; }.role-indicator { position:absolute; top:4px; bottom:4px; left:4px; width:calc((100% - 8px)/4); border-radius:10px; background:linear-gradient(135deg,#173541,#285466); box-shadow:0 3px 8px rgba(23,53,65,.2); transform:translateX(calc(var(--role-position)*100%)); transition:transform 230ms cubic-bezier(.2,.8,.2,1); }.role-tab { position:relative; z-index:1; display:flex; align-items:center; justify-content:center; gap:5px; min-height:36px!important; padding:7px 3px!important; border:0; border-radius:10px; color:#66767d; background:transparent; font-size:11px!important; font-weight:600; transition:color 160ms ease; }.role-tab.is-active { color:#fff!important; }.role-tab svg { width:13px; height:13px; }
         .login-input { height:46px; border-radius:12px!important; background:#f7fafb!important; transition:border-color 160ms ease, box-shadow 160ms ease, background-color 160ms ease; }.login-input:focus { border-color:#4e9ab5!important; background:#fff!important; box-shadow:0 0 0 4px rgba(78,154,181,.15); }.login-error { display:none; align-items:flex-start; gap:8px; margin:0 0 14px; padding:10px 11px; border:1px solid #f0b9b9; border-radius:11px; color:#992f2f; background:#fff1f1; font-size:12px; line-height:1.35; }.login-error.visible { display:flex; }.login-error svg { width:15px; height:15px; flex:none; margin-top:1px; }.remember-row { margin:2px 0 16px; font-size:10px!important; line-height:1!important; color:#71868e!important; }.remember-row input { width:12px!important; height:12px!important; min-width:12px!important; min-height:12px!important; }.remember-row span { font-size:10px; }
         #btnSubmit { min-height:47px; border-radius:13px!important; background:linear-gradient(135deg,#173541,#285466)!important; box-shadow:0 8px 16px rgba(23,53,65,.26); transition:transform 160ms ease, box-shadow 160ms ease, opacity 160ms ease; }#btnSubmit:hover:not(:disabled) { transform:translateY(-1px); box-shadow:0 11px 20px rgba(23,53,65,.32); }.login-footer { display:flex; align-items:center; justify-content:center; gap:9px; margin:8px 0 0; color:#547681; text-align:center; font-size:10px; letter-spacing:.08em; font-weight:600; }.login-footer::before,.login-footer::after { content:""; height:1px; flex:1; background:linear-gradient(90deg, transparent, #a9cbd5); }.login-footer::after { background:linear-gradient(90deg, #a9cbd5, transparent); } body.login-page .kambus-toast, body.login-page #kambusNotificationPanel { background:rgba(255,255,255,.98); border-color:#dce7e9; border-radius:14px; box-shadow:0 14px 32px rgba(23,53,65,.13); } @keyframes login-enter { from { opacity:0; transform:translateY(12px); } to { opacity:1; transform:translateY(0); } } @media(max-width:380px) { body.login-page::before { top:-142px; }.login-card { padding:22px 18px; }.role-tab { font-size:10px!important; }.role-tab svg { display:none; } }
@@ -30,7 +30,7 @@
     <main class="login-shell">
       <section class="login-card">
         <header class="login-brand">
-            <img src="brand/kitsw-crest.png" alt="Kakatiya Institute of Technology and Science, Warangal" class="login-crest">
+            <img src="brand/mark-white.svg" alt="" class="login-mark">
             <div><img src="brand/wordmark-navy.svg" alt="KAMBUS" class="login-wordmark"></div>
         </header>
 
@@ -70,7 +70,7 @@
                 <svg class="w-4 h-4" aria-hidden="true"><use href="icons.svg#icon-arrow-right"/></svg>
             </button>
         </form>
-      </section><p class="login-footer">KITS Warangal &middot; KAMBUS</p>
+      </section><p class="login-footer">KAMBUS Admin</p>
     </main>
 
     <script>
