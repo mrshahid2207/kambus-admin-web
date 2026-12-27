@@ -13,7 +13,7 @@ const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
 {
     const START = 420, END = 4700, ROAD = 520;
     const STOPS = [{ name: "Lake Road", x: START, people: 0 }, { name: "Old Market", x: 1980, people: 4 }, { name: "Railway Gate", x: 3300, people: 3 }, { name: "College", x: END, people: 0 }];
-    const HOME = 1;  // Asha waits here
+    const HOME = 1;  // Arhan waits here
     const at = stop => (stop.x - START) / (END - START);
     const world = $("world"), road = $("road"), scene = $("scene");
 
@@ -111,7 +111,7 @@ const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
         hint.style.transform = `translate(calc(${left}px - 50%), ${scene.clientHeight - (600 - ROAD + 100) * unit - 48}px)`;
     }
 
-    // What Asha's phone says at this moment.
+    // What Arhan's phone says at this moment.
     let said = "";
     function tell() {
         const home = at(STOPS[HOME]), minutes = Math.round(p * 38), clock = 7 * 60 + 52 + minutes;
@@ -173,10 +173,10 @@ const clamp = (n, low, high) => Math.min(high, Math.max(low, n));
             driver: ["Bus Wait Request", "1 student at Old Market \u2014 waiting 2 min."], office: "No message. The student and the driver settle it." },
         { id: "missed", label: "Student misses it", student: ["Alternative Bus Allotted", "Bus 12 has been automatically allotted because you missed Bus 7."], parent: "The map now shows the bus that picks up the child.",
             driver: ["Message to the driver of bus 12", "New pickup allotted to Bus 12: Old Market."], office: "No message. The seat is already arranged." },
-        { id: "sos", label: "SOS is pressed", student: ["SOS sent", "The transport office has been alerted.", 1], parent: ["Emergency SOS from your child", "Asha triggered an emergency alert (Bus 7)", 1],
-            driver: "No message. The office decides whom to call.", office: ["SOS Alert: Asha", "Asha (Bus 7) triggered an emergency SOS", 1] },
+        { id: "sos", label: "SOS is pressed", student: ["SOS sent", "The transport office has been alerted.", 1], parent: ["Emergency SOS from your child", "Arhan triggered an emergency alert (Bus 7)", 1],
+            driver: "No message. The office decides whom to call.", office: ["SOS Alert: Arhan", "Arhan (Bus 7) triggered an emergency SOS", 1] },
     ];
-    const PHONES = [["student", "Student", "Asha"], ["parent", "Parent", "in schools"], ["driver", "Driver", "bus 7"], ["office", "Transport office", "app and website"]];
+    const PHONES = [["student", "Student", "Arhan"], ["parent", "Parent", "in schools"], ["driver", "Driver", "bus 7"], ["office", "Transport office", "app and website"]];
     const show = event => {
         $("stage").dataset.event = event.id;
         for (const button of $("events").children) button.setAttribute("aria-pressed", String(button.dataset.id === event.id));
