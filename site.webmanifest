@@ -1,7 +1,7 @@
 {
   "name": "KAMBUS",
   "short_name": "KAMBUS",
-  "start_url": "/",
+  "start_url": "login.html",
   "display": "standalone",
   "background_color": "#FAFAF8",
   "theme_color": "#173541",

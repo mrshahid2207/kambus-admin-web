@@ -2,248 +2,170 @@
 <html lang="en">
 <head>
     <meta charset="UTF-8">
-    <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover">
-    <title>KAMBUS</title>
-    <meta name="theme-color" content="#173541">
-    <meta name="description" content="KAMBUS, live bus tracking for your college.">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <title>KAMBUS: live bus tracking for colleges and schools</title>
+    <meta name="description" content="KAMBUS shows students, parents, drivers and the transport office the same bus at the same moment. Try it on this page, then ask for it.">
+    <meta name="theme-color" content="#14263f">
+    <meta property="og:title" content="KAMBUS: live bus tracking for colleges and schools">
+    <meta property="og:description" content="Drive the bus, cause some trouble, and see what every phone shows.">
+    <meta property="og:type" content="website">
+    <meta property="og:url" content="https://kambus-admin.onrender.com/">
+    <meta property="og:image" content="https://kambus-admin.onrender.com/icon-512.png">
+    <link rel="canonical" href="https://kambus-admin.onrender.com/">
     <link rel="icon" href="favicon.svg" type="image/svg+xml">
     <link rel="icon" href="favicon.ico" sizes="48x48">
     <link rel="apple-touch-icon" href="apple-touch-icon.png">
     <link rel="manifest" href="site.webmanifest">
-    <link rel="stylesheet" href="kambus.css">
-    <script src="kambus-ui.js"></script>
-    <style>
-        body.login-page { position:relative; overflow:hidden; background:#fff; }
-        body.login-page::before, body.login-page::after { content:""; position:fixed; z-index:0; width:150vw; pointer-events:none; }
-        body.login-page::before { top:-126px; left:-25vw; height:212px; border-radius:0 0 50% 50%; background:radial-gradient(ellipse at 50% 100%, rgba(91,157,179,.28), transparent 58%), linear-gradient(135deg, #10303c, #1d4a5a); box-shadow:0 8px 28px rgba(23,53,65,.12); }
-        body.login-page::after { bottom:-146px; right:-29vw; height:238px; border-radius:50% 50% 0 0; background:radial-gradient(ellipse at 50% 0%, rgba(111,183,204,.34), transparent 60%), linear-gradient(135deg, #174251, #0f2b36); box-shadow:0 -8px 28px rgba(23,53,65,.08); }
-        .login-shell { position:relative; z-index:1; width:min(100%, 410px); animation:login-enter 220ms ease-out both; }
-        .login-card { position:relative; padding:26px; background:transparent; border:0; border-radius:0; box-shadow:none; }
-        .login-brand { display:flex; align-items:center; justify-content:center; gap:14px; margin-bottom:25px; }.login-mark { width:52px!important; height:52px!important; border-radius:14px; box-shadow:0 7px 18px rgba(23,53,65,.16); }.login-wordmark { height:23px!important; }.login-brand > div { gap:0!important; }
-        .role-tabs { --role-position: 0; position:relative; display:grid; grid-template-columns:repeat(4,1fr); gap:2px; padding:4px; border:1px solid #dce5e8; border-radius:14px; background:#edf2f3; }.role-indicator { position:absolute; top:4px; bottom:4px; left:4px; width:calc((100% - 8px)/4); border-radius:10px; background:linear-gradient(135deg,#173541,#285466); box-shadow:0 3px 8px rgba(23,53,65,.2); transform:translateX(calc(var(--role-position)*100%)); transition:transform 230ms cubic-bezier(.2,.8,.2,1); }.role-tab { position:relative; z-index:1; display:flex; align-items:center; justify-content:center; gap:5px; min-height:36px!important; padding:7px 3px!important; border:0; border-radius:10px; color:#66767d; background:transparent; font-size:11px!important; font-weight:600; transition:color 160ms ease; }.role-tab.is-active { color:#fff!important; }.role-tab svg { width:13px; height:13px; }
-        .login-input { height:46px; border-radius:12px!important; background:#f7fafb!important; transition:border-color 160ms ease, box-shadow 160ms ease, background-color 160ms ease; }.login-input:focus { border-color:#4e9ab5!important; background:#fff!important; box-shadow:0 0 0 4px rgba(78,154,181,.15); }.login-error { display:none; align-items:flex-start; gap:8px; margin:0 0 14px; padding:10px 11px; border:1px solid #f0b9b9; border-radius:11px; color:#992f2f; background:#fff1f1; font-size:12px; line-height:1.35; }.login-error.visible { display:flex; }.login-error svg { width:15px; height:15px; flex:none; margin-top:1px; }.remember-row { margin:2px 0 16px; font-size:10px!important; line-height:1!important; color:#71868e!important; }.remember-row input { width:12px!important; height:12px!important; min-width:12px!important; min-height:12px!important; }.remember-row span { font-size:10px; }
-        #btnSubmit { min-height:47px; border-radius:13px!important; background:linear-gradient(135deg,#173541,#285466)!important; box-shadow:0 8px 16px rgba(23,53,65,.26); transition:transform 160ms ease, box-shadow 160ms ease, opacity 160ms ease; }#btnSubmit:hover:not(:disabled) { transform:translateY(-1px); box-shadow:0 11px 20px rgba(23,53,65,.32); }.login-footer { display:flex; align-items:center; justify-content:center; gap:9px; margin:8px 0 0; color:#547681; text-align:center; font-size:10px; letter-spacing:.08em; font-weight:600; }.login-footer::before,.login-footer::after { content:""; height:1px; flex:1; background:linear-gradient(90deg, transparent, #a9cbd5); }.login-footer::after { background:linear-gradient(90deg, #a9cbd5, transparent); } body.login-page .kambus-toast, body.login-page #kambusNotificationPanel { background:rgba(255,255,255,.98); border-color:#dce7e9; border-radius:14px; box-shadow:0 14px 32px rgba(23,53,65,.13); } @keyframes login-enter { from { opacity:0; transform:translateY(12px); } to { opacity:1; transform:translateY(0); } } @media(max-width:380px) { body.login-page::before { top:-142px; }.login-card { padding:22px 18px; }.role-tab { font-size:10px!important; }.role-tab svg { display:none; } }
-    </style>
+    <link rel="preload" href="fonts/barlow-condensed-700.woff2" as="font" type="font/woff2" crossorigin>
+    <link rel="stylesheet" href="landing.css">
 </head>
-<body class="login-page text-navy font-sans min-h-screen flex flex-col items-center justify-center p-4">
+<body>
+<a class="skip" href="#ask">Skip to the request form</a>
 
-    <main class="login-shell">
-      <section class="login-card">
-        <header class="login-brand">
-            <img src="brand/mark-white.svg" alt="" class="login-mark">
-            <div><img src="brand/wordmark-navy.svg" alt="KAMBUS" class="login-wordmark"></div>
-        </header>
+<!-- One bus, drawn once: the ride, the trouble scene and the fleet all use it. -->
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+    <symbol id="bus" viewBox="-140 -118 284 126" overflow="visible">
+        <ellipse cx="0" cy="1" rx="134" ry="6" fill="#0b1a24" opacity=".28"/>
+        <path d="M-130-14V-92q0-16 16-16H98q16 0 21 13l13 38q3 8 3 18v25z" fill="#ffc62e"/>
+        <path d="M-130-14v-12H135v12z" fill="#e39a12"/>
+        <path d="M-118-108H98q12 0 18 8H-128q3-8 10-8z" fill="#ffe08a"/>
+        <path d="M-130-46H134l1 8H-130z" fill="#173541"/>
+        <g fill="#173541"><rect x="-120" y="-92" width="36" height="36" rx="5"/><rect x="-80" y="-92" width="36" height="36" rx="5"/><rect x="-40" y="-92" width="36" height="36" rx="5"/><rect x="0" y="-92" width="30" height="36" rx="5"/></g>
+        <g fill="#7fd0dc"><path d="M-120-60l32-32h4v31q0 5-5 5h-26q-5 0-5-4zM-80-60l32-32h4v31q0 5-5 5h-26q-5 0-5-4zM-40-60l32-32h4v31q0 5-5 5h-26q-5 0-5-4z" opacity=".32"/></g>
+        <rect x="38" y="-94" width="32" height="78" rx="5" fill="#173541"/><path d="M54-92v74" stroke="#ffc62e" stroke-width="3"/>
+        <path d="M78-94h20q8 0 11 7l12 33H78z" fill="#173541"/><path d="M90-94h11q5 1 7 6L92-54H78v-16z" fill="#7fd0dc" opacity=".42"/>
+        <rect x="126" y="-36" width="10" height="11" rx="4" fill="#fff6d6"/><rect x="-133" y="-36" width="6" height="12" rx="3" fill="#ff5d4a"/>
+        <text x="-7" y="-27" font-family="Barlow Condensed, sans-serif" font-weight="700" font-size="14" fill="#173541" text-anchor="middle">COLLEGE BUS</text>
+        <path d="M-104-10a26 26 0 0 1 52 0zM62-10a26 26 0 0 1 52 0z" fill="#173541"/>
+    </symbol>
+    <symbol id="wheel" viewBox="-20 -20 40 40"><circle r="19" fill="#0d1f29"/><circle r="10" fill="#c7d5d8"/><path d="M-9 0H9M0-9V9" stroke="#5d7780" stroke-width="3"/><circle r="3" fill="#173541"/></symbol>
+    <symbol id="minibus" viewBox="0 0 30 16"><path d="M1 13V4q0-3 3-3h19q3 0 4 3l2 5v4z" fill="currentColor"/><path d="M4 4h5v4H4zM11 4h5v4h-5zM18 4h5l2 4h-7z" fill="#fff" opacity=".85"/><circle cx="7" cy="13" r="2.6" fill="#0d1f29"/><circle cx="23" cy="13" r="2.6" fill="#0d1f29"/></symbol>
+</svg>
 
-        <form id="loginForm" onsubmit="handleLogin(event)" class="space-y-4" novalidate>
-            <div>
-                <label id="identityLabel" for="username" class="block text-xs font-semibold mb-1.5 text-navy">Admin ID, Phone or Email</label>
-                <div class="relative flex items-center">
-                    <span class="absolute left-3 text-ink-muted flex items-center pointer-events-none">
-                        <svg class="w-4 h-4" aria-hidden="true"><use href="icons.svg#icon-id-card"/></svg>
-                    </span>
-                    <input type="text" id="username" name="username" required autocomplete="username" placeholder="Enter admin ID, phone or email" autocapitalize="none" autocorrect="off" spellcheck="false" enterkeyhint="next"
-                           class="login-input w-full pl-9 pr-3 py-2 border border-line text-sm text-navy placeholder-ink-muted focus:outline-none">
-                </div>
+<header class="top">
+    <a href="#ride" class="logo" aria-label="KAMBUS, top of the page"><svg viewBox="-2 0 326 56" aria-hidden="true"><g fill="none" stroke="currentColor" stroke-width="8"><path d="M4 0v56M36-2 6 29M14 24l23 34"/><path d="M58 60 76-6l18 66"/><path d="M116 60V0l16 34L148 0v60"/><path d="M172 0v56M172 4h16c12 0 16 5 16 11.500S200 26 188 26h-16M172 30h18c13 0 16 5 16 11s-4 11-16 11h-18"/><path d="M228 0v36q0 16 16 16t16-16V0"/><path d="M315 14q-2-10-15-10-15 0-15 10.500T300 28q17 3 17 13.500T300 52q-13 0-16-10"/></g><circle cx="76" cy="40" r="5" fill="#ffc62e"/></svg></a>
+    <nav aria-label="On this page"><a href="#trouble">Bad mornings</a><a href="#seats">Features</a><a href="#questions">Questions</a></nav>
+    <a href="login.html" class="login" id="login">Login</a>
+</header>
+
+<main>
+<section class="ride" id="ride" aria-label="A morning with KAMBUS">
+    <div class="scene" id="scene"><svg id="world" preserveAspectRatio="xMinYMax slice" aria-hidden="true"></svg></div>
+    <div class="pitch">
+        <h1>Know where the college bus is.</h1>
+        <p>KAMBUS shows students, parents, drivers and the transport office the same bus, at the same moment.</p>
+        <a class="go" href="#ask">Ask for KAMBUS</a>
+    </div>
+    <div class="pocket" aria-live="off">
+        <div class="pocket-top"><b id="clock">7:52</b><span>Asha's phone</span></div>
+        <p class="pocket-eta"><strong id="eta">12</strong> <span id="etaUnit">min to Old Market</span></p>
+        <div class="track" aria-hidden="true"><i id="trackDone"></i><svg id="trackBus" viewBox="0 0 30 16"><use href="#minibus"/></svg></div>
+        <p class="pocket-note" id="pocketNote">Bus 7 has left Lake Road.</p>
+    </div>
+    <div class="drive">
+        <button type="button" id="play" aria-label="Pause the bus"><svg viewBox="0 0 24 24" aria-hidden="true"><path id="playIcon" d="M7 5h4v14H7zM13 5h4v14h-4z"/></svg></button>
+        <div class="line">
+            <input type="range" id="road" min="0" max="1000" value="0" aria-label="Drive the bus along its route">
+            <ol id="stopNames" aria-hidden="true"></ol>
+        </div>
+    </div>
+    <p class="hint" id="hint">Drag the bus</p>
+</section>
+
+<section class="trouble" id="trouble">
+    <div class="wrap">
+        <h2>Now make the morning go wrong.</h2>
+        <p class="lead">Press a button. Each phone shows the message KAMBUS sends to that person.</p>
+        <div class="stage" id="stage" data-event="">
+            <svg viewBox="0 0 900 230" preserveAspectRatio="xMidYMax slice" aria-hidden="true">
+                <rect width="900" height="230" fill="#bfe6ec"/>
+                <path d="M0 150q120-50 240-20t230-16 210 10 220-24V230H0z" fill="#8ccbd0"/><path d="M0 172q160-34 330-10t300-8 270 0V230H0z" fill="#4f9f9f"/>
+                <rect y="184" width="900" height="46" fill="#26424e"/><path d="M0 207h900" stroke="#fff" stroke-opacity=".55" stroke-width="3" stroke-dasharray="30 26"/>
+                <g class="on-traffic"><g transform="translate(610 200)"><path d="M-56-6v-16q0-6 8-7l14-3 14-18h38l18 19 14 3q6 2 6 9v13z" fill="#ff5d4a"/><path d="M-14-46h14v14h-26zM6-46h12l12 14H6z" fill="#173541"/><circle cx="-32" cy="-5" r="10" fill="#0d1f29"/><circle cx="32" cy="-5" r="10" fill="#0d1f29"/></g><g transform="translate(755 200)"><path d="M-46-6v-22l16-30h52q10 0 10 10v42z" fill="#2f9c78"/><path d="M-30-50h28v22h-42zM6-50h20v22H6z" fill="#173541"/><path d="M-46-28h78v6h-78z" fill="#ffc62e"/><circle cx="-30" cy="-5" r="9" fill="#0d1f29"/><circle cx="20" cy="-5" r="9" fill="#0d1f29"/></g><g transform="translate(860 200)"><path d="M-46-6v-18q0-6 8-7l10-1 14-18h34l14 19v25z" fill="#f4f1ea"/><path d="M-8-46h10v14h-20zM8-46h10l10 14H8z" fill="#173541"/><circle cx="-26" cy="-5" r="10" fill="#0d1f29"/><circle cx="24" cy="-5" r="10" fill="#0d1f29"/></g></g>
+                <g class="on-breakdown"><g fill="#5d7780"><circle class="puff" cx="466" cy="122" r="15"/><circle class="puff p2" cx="480" cy="122" r="20"/><circle class="puff p3" cx="472" cy="122" r="13"/></g><path d="M560 200l18-40 18 40z" fill="#ff5d4a"/><path d="M571 176h14l4 9h-22z" fill="#fff"/><g transform="translate(790 202) scale(.72)"><use href="#bus" x="-140" y="-118" width="284" height="126"/><use href="#wheel" x="-98" y="-30" width="40" height="40"/><use href="#wheel" x="68" y="-30" width="40" height="40"/></g></g>
+                <g class="on-wait"><g class="runner" transform="translate(690 200)"><circle cx="0" cy="-62" r="10" fill="#8b5a3c"/><path d="M-10-66q10-14 20 0l-2-8q-8-8-16 0z" fill="#1c1310"/><path d="M-9-50h18l3 26h-24z" fill="#ff5d4a"/><path d="M8-48h9v18H8z" fill="#173541"/><path d="M-6-24l-12 20M4-24l10 12-4 12" stroke="#173541" stroke-width="7" fill="none" stroke-linecap="round"/></g><g transform="translate(790 184)"><path d="M0 0v-96" stroke="#173541" stroke-width="6"/><rect x="-44" y="-118" width="88" height="34" rx="6" fill="#173541"/><text y="-95" text-anchor="middle" font-family="Barlow Condensed" font-weight="600" font-size="19" fill="#fff">Old Market</text></g></g>
+                <g class="on-missed"><g class="runner" transform="translate(120 200)"><circle cx="0" cy="-62" r="10" fill="#8b5a3c"/><path d="M-10-62q-1-13 10-13t10 13q-4-6-10-6t-10 6z" fill="#1c1310"/><path d="M-9-50h18l3 26h-24z" fill="#ffc62e"/><path d="M-6-24l-4 24M6-24l4 24M-8-46l-14-14M8-46l14-14" stroke="#173541" stroke-width="7" fill="none" stroke-linecap="round"/></g></g>
+                <g class="on-sos"><circle class="ring" cx="372" cy="118" r="60" fill="none" stroke="#ff5d4a" stroke-width="8"/><circle class="ring r2" cx="372" cy="118" r="60" fill="none" stroke="#ff5d4a" stroke-width="8"/></g>
+                <g class="stage-bus" transform="translate(372 202)"><use href="#bus" x="-140" y="-118" width="284" height="126"/><use href="#wheel" x="-98" y="-30" width="40" height="40"/><use href="#wheel" x="68" y="-30" width="40" height="40"/></g>
+            </svg>
+            <div class="buttons" id="events" role="group" aria-label="What goes wrong"></div>
+        </div>
+        <div class="phones" id="phones" aria-live="polite"></div>
+    </div>
+</section>
+
+<section class="seats" id="seats">
+    <div class="wrap">
+        <h2>Fill the seats with what you need.</h2>
+        <p class="lead">Every seat is a feature. Tap one to read about it and take it along.</p>
+        <div class="coach">
+            <div class="cab" aria-hidden="true"><svg viewBox="0 0 60 300" preserveAspectRatio="none"><path d="M0 0h20q40 0 40 60v180q0 60-40 60H0z" fill="#173541"/><path d="M8 20h10q26 0 26 46v168q0 46-26 46H8z" fill="#7fd0dc"/><path d="M8 20h10q26 0 26 46v60L8 190z" fill="#fff" opacity=".35"/></svg></div>
+            <div class="plan" id="plan"></div>
+        </div>
+        <div class="about" aria-live="polite"><p id="seatAbout"><b>Live bus map.</b> Students see the bus move and how many minutes it still needs.</p><a class="go" href="#ask" id="toAsk">Take 2 seats to the form</a></div>
+    </div>
+</section>
+
+<section class="ask" id="ask">
+    <div class="wrap">
+        <h2>Fill in your boarding pass.</h2>
+        <p class="lead">Tell us about your buses. The KAMBUS team will call you.</p>
+        <div class="done" id="done" hidden tabindex="-1"><h3>Your request is on board.</h3><p id="doneText"></p></div>
+        <form class="pass" id="pass" novalidate>
+            <div class="fields">
+                <fieldset class="kind"><legend>We are a</legend>
+                    <label><input type="radio" name="institution_type" value="college" checked><span>College</span></label>
+                    <label><input type="radio" name="institution_type" value="school"><span>School</span></label>
+                </fieldset>
+                <label class="wide" for="fInstitution"><span id="institutionLabel">College name</span><input id="fInstitution" name="institution" maxlength="150" required autocomplete="organization"></label>
+                <label for="fName">Your name<input id="fName" name="name" maxlength="100" required autocomplete="name"></label>
+                <label for="fRole">Your role<select id="fRole" name="role"><option value="">Choose</option><option>Principal or director</option><option>Transport in-charge</option><option>Owner or management</option><option>Office staff</option><option>Student or parent</option><option>Other</option></select></label>
+                <label for="fPhone">Phone number<input id="fPhone" name="phone" type="tel" inputmode="tel" maxlength="20" required autocomplete="tel"></label>
+                <label for="fEmail">Email (optional)<input id="fEmail" name="email" type="email" maxlength="120" autocomplete="email"></label>
+                <label for="fCity">City or town (optional)<input id="fCity" name="city" maxlength="80" autocomplete="address-level2"></label>
+                <label for="fStudents">Bus students, about (optional)<input id="fStudents" name="students" type="number" inputmode="numeric" min="1" max="100000"></label>
+                <div class="wide fleet"><label for="fBuses">How many buses? <output id="busCount" for="fBuses">6</output></label>
+                    <input id="fBuses" name="buses" type="range" min="1" max="60" value="6"><div class="lot" id="lot" aria-hidden="true"></div></div>
+                <label class="wide" for="fMessage">What goes wrong today? (optional)<textarea id="fMessage" name="message" rows="3" maxlength="1000"></textarea></label>
+                <label class="trap" aria-hidden="true">Website<input name="website" tabindex="-1" autocomplete="off"></label>
+                <p class="error wide" id="error" role="alert" hidden></p>
+                <button class="send wide" id="send">Send my request</button>
+                <p class="small wide">We use these details only to talk to you about KAMBUS. Ask us and we delete them.</p>
             </div>
-
-            <div>
-                <label for="password" class="block text-xs font-semibold mb-1.5 text-navy">Password</label>
-                <div class="relative flex items-center">
-                    <span class="absolute left-3 text-ink-muted flex items-center pointer-events-none">
-                        <svg class="w-4 h-4" aria-hidden="true"><use href="icons.svg#icon-lock"/></svg>
-                    </span>
-                    <input type="password" id="password" name="password" required autocomplete="current-password" placeholder="Enter password" enterkeyhint="go"
-                           class="login-input w-full pl-9 pr-10 py-2 border border-line text-sm text-navy placeholder-ink-muted focus:outline-none">
-                    <button type="button" onclick="togglePasswordVisibility('password', 'passwordToggleIcon')" aria-label="Show or hide password" aria-pressed="false" class="absolute right-2.5 text-ink-muted hover:text-navy p-1 focus:outline-none">
-                        <svg id="passwordToggleIcon" class="w-4 h-4" aria-hidden="true"><use href="icons.svg#icon-eye"/></svg>
-                    </button>
-                </div>
-            </div>
-            <label for="rememberMe" class="remember-row flex items-center gap-1.5 w-fit cursor-pointer select-none">
-                <input type="checkbox" id="rememberMe" class="w-3.5 h-3.5 rounded-sm border-line text-navy accent-navy">
-                <span>Remember me</span>
-            </label>
-
-            <div id="loginError" class="login-error" role="alert" aria-live="polite"><svg aria-hidden="true"><use href="icons.svg#icon-alert"/></svg><span></span></div>
-            <button type="submit" id="btnSubmit" class="w-full py-2.5 px-4 text-white text-sm font-semibold flex items-center justify-center gap-2 disabled:opacity-60">
-                <span>Sign In</span>
-                <svg class="w-4 h-4" aria-hidden="true"><use href="icons.svg#icon-arrow-right"/></svg>
-            </button>
+            <aside class="stub" id="stub" aria-label="Your boarding pass">
+                <p class="stub-head"><span>Boarding pass</span><b>KAMBUS</b></p>
+                <p class="stub-name" id="stubInstitution">Your college</p>
+                <dl><div><dt>Passenger</dt><dd id="stubName">Your name</dd></div><div><dt>Buses</dt><dd id="stubBuses">6</dd></div><div><dt>Plan that fits</dt><dd id="stubPlan">Basic</dd></div></dl>
+                <p class="stub-label" id="stubSeatsLabel">Seats taken</p>
+                <ul id="stubSeats"></ul>
+                <svg class="stub-bus" viewBox="-140 -118 284 132" aria-hidden="true"><use href="#bus" x="-140" y="-118" width="284" height="126"/><use href="#wheel" x="-98" y="-30" width="40" height="40"/><use href="#wheel" x="68" y="-30" width="40" height="40"/></svg>
+                <svg class="bars" id="bars" preserveAspectRatio="none" aria-hidden="true"></svg>
+                <span class="stamp" aria-hidden="true">On board</span>
+            </aside>
         </form>
-      </section><p class="login-footer">KAMBUS Admin</p>
-    </main>
+    </div>
+</section>
 
-    <script>
-        const API_BASE = "https://kambus-backend.onrender.com";
-        document.addEventListener("DOMContentLoaded", () => {
-            const isRemembered = localStorage.getItem("kambus_remember") === "true";
-            const savedIdentifier = localStorage.getItem("kambus_saved_identifier");
-            const rememberCheckbox = document.getElementById("rememberMe");
+<section class="questions" id="questions">
+    <div class="wrap">
+        <h2>Before you get on</h2>
+        <div class="qs">
+            <details open><summary>Do we have to buy GPS devices?</summary><p>No. The driver's Android phone sends the position while a trip is running.</p></details>
+            <details><summary>Which phones and computers does it need?</summary><p>Android phones for students, parents and drivers. The transport office can also use any web browser on a computer.</p></details>
+            <details><summary>How do our students get into KAMBUS?</summary><p>From one Excel file, up to 1,000 students at a time, with their bus, stop and bus fee. You can also add them one by one.</p></details>
+            <details><summary>Can the driver use it in our language?</summary><p>The driver's screen works in English, Hindi and Telugu, and can speak the next stop aloud.</p></details>
+            <details><summary>Can other colleges see our buses?</summary><p>No. Each college sees only its own buses, students and drivers.</p></details>
+            <details><summary>What is different for a school?</summary><p>Parents get their own app. They follow their child's bus, and get a message when the driver scans the child's pass.</p></details>
+        </div>
+    </div>
+</section>
+</main>
 
-            if (isRemembered && rememberCheckbox) {
-                rememberCheckbox.checked = true;
-                if (savedIdentifier) {
-                    const usernameInput = document.getElementById("username");
-                    if (usernameInput) usernameInput.value = savedIdentifier;
-                }
-            }
-        });
-
-        function showLoginError(message) {
-            const banner = document.getElementById("loginError");
-            banner.querySelector("span").textContent = message;
-            banner.classList.add("visible");
-        }
-
-        function hideLoginError() {
-            document.getElementById("loginError").classList.remove("visible");
-        }
-
-        function togglePasswordVisibility(inputId, iconId) {
-            const passwordInput = document.getElementById(inputId);
-            const toggleIcon = document.getElementById(iconId);
-            if (!passwordInput || !toggleIcon) return;
-
-            const isPassword = passwordInput.type === "password";
-            passwordInput.type = isPassword ? "text" : "password";
-            toggleIcon.innerHTML = `<use href="icons.svg#icon-${isPassword ? 'eye-slash' : 'eye'}"/>`;
-            const toggleButton = toggleIcon.closest("button");
-            if (toggleButton) toggleButton.setAttribute("aria-pressed", String(isPassword));
-        }
-
-        async function handleLogin(e) {
-            e.preventDefault();
-            hideLoginError();
-
-            const identifier = document.getElementById("username").value.trim();
-            const password = document.getElementById("password").value;
-            const rememberMe = document.getElementById("rememberMe")?.checked || false;
-            const button = document.getElementById("btnSubmit");
-
-            if (!identifier || !password) {
-                notifyUser("warn", "Required Fields", "Please enter your identifier and password.");
-                return;
-            }
-
-            const originalButtonContent = button.innerHTML;
-            button.disabled = true;
-            button.innerHTML = `
-                <span>Signing In...</span>
-                <svg class="w-4 h-4 animate-spin" aria-hidden="true"><use href="icons.svg#icon-spinner"/></svg>
-            `;
-
-            try {
-                let response = await fetch(`${API_BASE}/auth/login/ops`, {
-                    method: "POST",
-                    headers: {
-                        "Content-Type": "application/json"
-                    },
-                    body: JSON.stringify({
-                        identifier: identifier,
-                        password: password
-                    })
-                });
-
-                // Fallback while remote backend is completing its redeploy
-                if (response.status === 404) {
-                    response = await fetch(`${API_BASE}/auth/login`, {
-                        method: "POST",
-                        headers: { "Content-Type": "application/json" },
-                        body: JSON.stringify({ identifier: identifier, password: password, role: "driver" })
-                    });
-                    if (response.status === 401) {
-                        const adminTry = await fetch(`${API_BASE}/auth/login`, {
-                            method: "POST",
-                            headers: { "Content-Type": "application/json" },
-                            body: JSON.stringify({ identifier: identifier, password: password, role: "admin" })
-                        });
-                        if (adminTry.ok) {
-                            response = adminTry;
-                        }
-                    }
-                }
-
-                const data = await response.json();
-
-                if (!response.ok) {
-                    let errorTitle = "Invalid Credentials";
-                    let errorMsg = data.detail || "Please check your login details and try again.";
-
-                    if (response.status === 403) {
-                        errorTitle = "Access Denied";
-                        errorMsg = data.detail || "Your account is not authorized or is inactive.";
-                    } else if (response.status === 429) {
-                        errorTitle = "Too Many Attempts";
-                        errorMsg = data.detail || "Account temporarily locked. Please try again later.";
-                    } else if (response.status >= 500) {
-                        errorTitle = "Server Unavailable";
-                        errorMsg = "Please try again in a few moments.";
-                    }
-
-                    throw new Error(errorMsg);
-                }
-
-                if (!data.access_token) {
-                    throw new Error("Authentication response was incomplete.");
-                }
-
-                // Trips need the phone's GPS, so the website has no driver page.
-                if (data.role === "driver") {
-                    throw new Error("Drivers sign in with the KAMBUS Ops app on their phone.");
-                }
-
-                localStorage.setItem("kambus_token", data.access_token);
-                localStorage.setItem("kambus_role", data.role);
-                localStorage.setItem("kambus_user_id", data.user_id);
-                if (data.student) {
-                    localStorage.setItem("kambus_student_dashboard", JSON.stringify(data.student));
-                }
-                if (data.driver) {
-                    localStorage.setItem("kambus_driver_dashboard", JSON.stringify(data.driver));
-                }
-                if (data.ops) {
-                    localStorage.setItem("kambus_ops_dashboard", JSON.stringify(data.ops));
-                }
-
-                if (rememberMe) {
-                    localStorage.setItem("kambus_remember", "true");
-                    localStorage.setItem("kambus_saved_identifier", identifier);
-                    localStorage.setItem("kambus_saved_role", data.role);
-                } else {
-                    localStorage.setItem("kambus_remember", "false");
-                    localStorage.removeItem("kambus_saved_identifier");
-                    localStorage.removeItem("kambus_saved_role");
-                }
-
-                notifyUser("ok", "Signed In", "Welcome to KAMBUS.");
-
-                setTimeout(() => {
-                    window.location.href = "admin.html";
-                }, 150);
-
-            } catch (error) {
-                let displayMsg = error.message;
-                let displayTitle = "Invalid Credentials";
-
-                if (error.name === "TypeError" || error.message.includes("fetch") || error.message.includes("network")) {
-                    displayTitle = window.navigator && window.navigator.onLine === false ? "No Internet" : "Connection Error";
-                    displayMsg = window.navigator && window.navigator.onLine === false
-                        ? "Please check your internet connection and try again."
-                        : "Unable to reach the server. Please check your network or server availability.";
-                }
-
-                notifyUser("danger", displayTitle, displayMsg);
-                showLoginError(displayMsg);
-                button.disabled = false;
-                button.innerHTML = originalButtonContent;
-            }
-        }
-
-        function notifyUser(type, title, message) {
-            if (typeof KambusNotify !== "undefined" && KambusNotify.notify) {
-                KambusNotify.notify({ type, title, message });
-            }
-        }
-    </script>
+<footer>
+    <div class="wrap"><p class="last">The bus is leaving.</p><a class="go" href="#ask">Ask for KAMBUS</a><a class="plain" href="login.html">Login for transport offices</a></div>
+    <svg viewBox="0 0 1200 60" preserveAspectRatio="none" aria-hidden="true"><path d="M0 20h1200v40H0z" fill="#0b1a24"/><path d="M0 40h1200" stroke="#fff" stroke-opacity=".5" stroke-width="3" stroke-dasharray="34 28"/></svg>
+    <svg class="foot-bus" viewBox="-140 -118 284 130" aria-hidden="true"><use href="#bus" x="-140" y="-118" width="284" height="126"/><use href="#wheel" x="-98" y="-30" width="40" height="40"/><use href="#wheel" x="68" y="-30" width="40" height="40"/></svg>
+</footer>
+<script src="landing.js"></script>
 </body>
 </html>
